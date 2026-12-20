@@ -1,0 +1,7 @@
+config ota 'main'
+	option repo 'xxccp/Actions-OpenWrt-RTL9617C'
+	option mirror ''
+	option keep_config '1'
+	option auto_check '1'
+	option auto_upgrade '0'
+	option check_cron '30 4 * * 6'

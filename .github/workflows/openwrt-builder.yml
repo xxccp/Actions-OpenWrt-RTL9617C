@@ -7,6 +7,9 @@ name: RTL9617C OpenWrt Builder
 
 on:
   repository_dispatch:
+  schedule:
+    # 每周六北京时间 01:00（UTC+8）= 每周五 UTC 17:00 自动编译全机型固件并发布至 Release
+    - cron: '0 17 * * 5'
   workflow_dispatch:
     inputs:
       source:
@@ -33,11 +36,12 @@ on:
         options:
           - rtl9617c
       profile:
-        description: '机型（单选常用机型，或选 all 编全部 10 款）'
+        description: '机型（默认 all 编译全部 10 款；也可单选具体机型）'
         required: true
-        default: 'youhua_pt1500_h10_2p5g'
+        default: 'all'
         type: choice
         options:
+          - all
           - youhua_pt1500_h10_2p5g
           - youhua_pt1500_h01_2p5g
           - youhua_pt1570_h10_cu_2p5g
@@ -48,7 +52,6 @@ on:
           - tianyi_tyfza1_4ge_asic
           - tianyi_tyfca1_2p5g
           - youhua_pt1570_r10_4ge
-          - all
       profile_custom:
         description: '机型（自定义覆盖，上游新增机型时填写；一般留空）'
         required: false
@@ -86,7 +89,7 @@ env:
   DIY_P2_SH: diy-part2.sh
 
   SOC: ${{ github.event.inputs.soc || 'rtl9617c' }}
-  PROFILE: ${{ github.event.inputs.profile_custom || github.event.inputs.profile || 'youhua_pt1500_h10_2p5g' }}
+  PROFILE: ${{ github.event.inputs.profile_custom || github.event.inputs.profile || 'all' }}
   PROFILE_CUSTOM: ${{ github.event.inputs.profile_custom || '' }}
   CONFIG_NAME: ${{ github.event.inputs.config_file || 'auto' }}
 
@@ -237,6 +240,10 @@ jobs:
         if [ -d files ]; then
           cp -a files openwrt/files
         fi
+        # 提前生成本次构建的 Release Tag，确保固件内置 /etc/rtl9617c-ota-version 与最终发布的 Tag 严格一致
+        TAG="rtl9617c-$(date +"%Y.%m.%d-%H%M")"
+        echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+        export RELEASE_TAG="${TAG}"
         chmod +x "$DIY_P2_SH"
         cd openwrt
         "$GITHUB_WORKSPACE/$DIY_P2_SH"
@@ -473,11 +480,15 @@ jobs:
           || make -j1 RTL9617C_CARGO="$HOST_CARGO" \
           || make -j1 V=s RTL9617C_CARGO="$HOST_CARGO"
         echo "status=success" >> "$GITHUB_OUTPUT"
-        grep -oE '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_.-]+=y' .config \
-          | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
-          | paste -sd'+' - > DEVICE_NAME || true
-        DN="$(cat DEVICE_NAME 2>/dev/null | tr -d '\r\n')"
-        [ -n "${DN}" ] || DN="${PROFILE}"
+        if [ "${PROFILE}" = "all" ]; then
+          DN="all"
+        else
+          grep -oE '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_.-]+=y' .config \
+            | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
+            | paste -sd'+' - > DEVICE_NAME || true
+          DN="$(cat DEVICE_NAME 2>/dev/null | tr -d '\r\n')"
+          [ -n "${DN}" ] || DN="${PROFILE}"
+        fi
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
@@ -527,14 +538,16 @@ jobs:
       id: tag
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
       run: |
-        echo "release_tag=rtl9617c-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+        TAG="${RELEASE_TAG:-rtl9617c-$(date +"%Y.%m.%d-%H%M")}"
+        echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
         {
-          echo "RTL9617C OpenWrt ${SOC} / ${PROFILE} (Memory-Optimized)"
+          echo "RTL9617C OpenWrt ${SOC} / ${PROFILE} (Memory-Optimized + OTA)"
           echo ""
+          echo "- 版本标签: \`${TAG}\`"
           echo "- 源码: ${SOURCE}@${REPO_BRANCH}"
           echo "- SoC: \`${SOC}\`"
           echo "- 机型: \`${PROFILE}\`"
-          echo "- 内置应用: RTL9617C 全套插件 + Vantage 主题 + ttyd + OxiDNS + Cloudflared + Tailscale + DDNS(CFv4) + WireGuard + ZRAM/内存调优"
+          echo "- 内置应用: RTL9617C 全套插件 + Vantage 主题 + ttyd(已修 libwebsockets 5.1) + OxiDNS + Cloudflared + Tailscale + DDNS(CFv4) + WireGuard + 原生 OTA 在线升级 + 深度内存/ZRAM调优"
           echo "- 构建: $(date +'%Y-%m-%d %H:%M:%S %Z')"
         } > release.txt
         echo "status=success" >> "$GITHUB_OUTPUT"

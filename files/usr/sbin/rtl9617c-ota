@@ -1,0 +1,328 @@
+#!/bin/sh
+#
+# RTL9617C 原生零常驻内存 OTA 在线升级工具
+# 支持从 GitHub Releases 自动匹配当前机型 sysupgrade.itb，强制 SHA256 + sysupgrade -T 校验
+#
+# 用法：
+#   rtl9617c-ota check            检查最新 Release 并缓存结果
+#   rtl9617c-ota upgrade [force]  下载、双重校验并执行 sysupgrade（force=即使版本号相同也升级）
+#   rtl9617c-ota auto             供 cron 调用：检查更新，若 auto_upgrade=1 且有新版则自动升级
+#   rtl9617c-ota cron             按 UCI 配置同步 /etc/crontabs/root
+#
+
+set -u
+
+STATUS_FILE="/tmp/rtl9617c-ota-status.json"
+PROGRESS_FILE="/tmp/rtl9617c-ota-progress.json"
+LOCK_DIR="/tmp/rtl9617c-ota.lock"
+IMG_FILE="/tmp/ota-sysupgrade.itb"
+SUM_FILE="/tmp/ota-sha256sums"
+VERSION_FILE="/etc/rtl9617c-ota-version"
+
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | tr '\r\n' '  '
+}
+
+write_progress() {
+	local state="$1"
+	local msg="$2"
+	local now
+	now="$(date '+%Y-%m-%d %H:%M:%S')"
+	printf '{"state":"%s","message":"%s","updated_at":"%s"}\n' \
+		"$(json_escape "$state")" "$(json_escape "$msg")" "$now" > "$PROGRESS_FILE"
+}
+
+get_board() {
+	if [ -r /tmp/sysinfo/board_name ]; then
+		tr -d '\r\n' < /tmp/sysinfo/board_name
+	else
+		printf '%s' "unknown"
+	fi
+}
+
+get_profile() {
+	get_board | tr ',-' '__'
+}
+
+get_current_version() {
+	if [ -r "$VERSION_FILE" ]; then
+		tr -d '\r\n' < "$VERSION_FILE"
+	else
+		printf '%s' "unknown"
+	fi
+}
+
+load_uci() {
+	REPO="$(uci -q get rtl9617c_ota.main.repo || echo 'xxccp/Actions-OpenWrt-RTL9617C')"
+	MIRROR="$(uci -q get rtl9617c_ota.main.mirror || true)"
+	KEEP_CONFIG="$(uci -q get rtl9617c_ota.main.keep_config || echo '1')"
+	AUTO_CHECK="$(uci -q get rtl9617c_ota.main.auto_check || echo '1')"
+	AUTO_UPGRADE="$(uci -q get rtl9617c_ota.main.auto_upgrade || echo '0')"
+	CHECK_CRON="$(uci -q get rtl9617c_ota.main.check_cron || echo '30 4 * * 6')"
+
+	# 严格校验 repo 格式（owner/name）
+	if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+		REPO="xxccp/Actions-OpenWrt-RTL9617C"
+	fi
+	# 严格校验 mirror URL 前缀
+	if [ -n "$MIRROR" ]; then
+		if ! printf '%s' "$MIRROR" | grep -Eq '^https?://[A-Za-z0-9._:/-]+$'; then
+			MIRROR=""
+		else
+			# 确保以 / 结尾，便于拼接 https://github.com/...
+			case "$MIRROR" in
+				*/) ;;
+				*) MIRROR="${MIRROR}/" ;;
+			esac
+		fi
+	fi
+}
+
+apply_mirror() {
+	local url="$1"
+	if [ -n "$MIRROR" ]; then
+		printf '%s%s' "$MIRROR" "$url"
+	else
+		printf '%s' "$url"
+	fi
+}
+
+cmd_check() {
+	load_uci
+	local board profile cur_ver api_url tmp_json
+	board="$(get_board)"
+	profile="$(get_profile)"
+	cur_ver="$(get_current_version)"
+	api_url="https://api.github.com/repos/${REPO}/releases/latest"
+	tmp_json="/tmp/ota-release-api.json"
+
+	rm -f "$tmp_json"
+	if ! curl -fsSL --connect-timeout 10 --max-time 25 \
+		-H "Accept: application/vnd.github+json" \
+		-H "User-Agent: RTL9617C-OpenWrt-OTA" \
+		"$api_url" -o "$tmp_json" 2>/dev/null; then
+		printf '{"ok":false,"error":"无法连接 GitHub API（%s），请检查网络或稍后重试"}\n' "$(json_escape "$api_url")"
+		return 1
+	fi
+
+	local tag published notes asset_name asset_url asset_size sha_url
+	tag="$(jsonfilter -i "$tmp_json" -e '@.tag_name' 2>/dev/null || true)"
+	published="$(jsonfilter -i "$tmp_json" -e '@.published_at' 2>/dev/null || true)"
+	notes="$(jsonfilter -i "$tmp_json" -e '@.body' 2>/dev/null | head -c 800 || true)"
+
+	if [ -z "$tag" ]; then
+		rm -f "$tmp_json"
+		printf '{"ok":false,"error":"未找到有效的 GitHub Release 发布记录"}\n'
+		return 1
+	fi
+
+	asset_name=""
+	asset_url=""
+	asset_size="0"
+	sha_url=""
+
+	local idx=0 name url size
+	while true; do
+		name="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].name" 2>/dev/null || true)"
+		[ -z "$name" ] && break
+		url="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].browser_download_url" 2>/dev/null || true)"
+		size="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].size" 2>/dev/null || echo '0')"
+		case "$name" in
+			*"-${profile}-squashfs-sysupgrade.itb")
+				asset_name="$name"
+				asset_url="$url"
+				asset_size="$size"
+				;;
+			"sha256sums")
+				sha_url="$url"
+				;;
+		esac
+		idx=$((idx + 1))
+	done
+	rm -f "$tmp_json"
+
+	local has_update="false"
+	if [ -n "$asset_url" ] && [ "$tag" != "$cur_ver" ]; then
+		has_update="true"
+	fi
+
+	local checked_at
+	checked_at="$(date '+%Y-%m-%d %H:%M:%S')"
+
+	cat <<EOF > "$STATUS_FILE"
+{
+  "ok": true,
+  "board": "$(json_escape "$board")",
+  "profile": "$(json_escape "$profile")",
+  "current_version": "$(json_escape "$cur_ver")",
+  "latest_version": "$(json_escape "$tag")",
+  "published_at": "$(json_escape "$published")",
+  "asset_name": "$(json_escape "$asset_name")",
+  "asset_url": "$(json_escape "$asset_url")",
+  "asset_size": ${asset_size:-0},
+  "sha256sums_url": "$(json_escape "$sha_url")",
+  "has_update": ${has_update},
+  "checked_at": "$(json_escape "$checked_at")",
+  "notes": "$(json_escape "$notes")"
+}
+EOF
+	cat "$STATUS_FILE"
+	return 0
+}
+
+cmd_upgrade() {
+	local force="${1:-}"
+	load_uci
+
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		write_progress "error" "已有升级任务正在运行，请勿重复点击"
+		return 1
+	fi
+	trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+
+	write_progress "checking" "正在从 GitHub Releases 检查最新版本..."
+	if ! cmd_check >/dev/null 2>&1; then
+		write_progress "error" "检查 GitHub Releases 失败，请检查网络连接"
+		return 1
+	fi
+
+	local latest cur_ver asset_name asset_url asset_size sha_url has_update
+	latest="$(jsonfilter -i "$STATUS_FILE" -e '@.latest_version' 2>/dev/null || true)"
+	cur_ver="$(jsonfilter -i "$STATUS_FILE" -e '@.current_version' 2>/dev/null || true)"
+	asset_name="$(jsonfilter -i "$STATUS_FILE" -e '@.asset_name' 2>/dev/null || true)"
+	asset_url="$(jsonfilter -i "$STATUS_FILE" -e '@.asset_url' 2>/dev/null || true)"
+	asset_size="$(jsonfilter -i "$STATUS_FILE" -e '@.asset_size' 2>/dev/null || echo '0')"
+	sha_url="$(jsonfilter -i "$STATUS_FILE" -e '@.sha256sums_url' 2>/dev/null || true)"
+	has_update="$(jsonfilter -i "$STATUS_FILE" -e '@.has_update' 2>/dev/null || echo 'false')"
+
+	if [ -z "$asset_url" ] || [ -z "$asset_name" ]; then
+		write_progress "error" "最新 Release（${latest}）中未找到匹配当前机型 $(get_profile) 的 sysupgrade.itb 固件"
+		return 1
+	fi
+
+	if [ "$has_update" != "true" ] && [ "$force" != "force" ]; then
+		write_progress "uptodate" "当前已是最新版本（${cur_ver}），无需升级"
+		return 0
+	fi
+
+	if [ -z "$sha_url" ]; then
+		write_progress "error" "最新 Release 缺少 sha256sums 校验文件，为保障安全已中止升级"
+		return 1
+	fi
+
+	# 检查 /tmp 剩余内存空间（需大于固件体积 + 16 MiB 安全余量）
+	local free_kb need_kb
+	free_kb="$(df -k /tmp | awk 'NR==2 {print $4}')"
+	need_kb=$(( (asset_size / 1024) + 16384 ))
+	if [ -n "$free_kb" ] && [ "$free_kb" -lt "$need_kb" ] 2>/dev/null; then
+		write_progress "error" "/tmp 可用内存不足（可用 $((free_kb / 1024)) MiB，需要 $((need_kb / 1024)) MiB），已中止下载"
+		return 1
+	fi
+
+	rm -f "$IMG_FILE" "$SUM_FILE"
+
+	local dl_sha_url dl_img_url
+	dl_sha_url="$(apply_mirror "$sha_url")"
+	dl_img_url="$(apply_mirror "$asset_url")"
+
+	write_progress "downloading" "正在下载校验文件 sha256sums..."
+	if ! curl -fsSL --connect-timeout 15 --max-time 60 "$dl_sha_url" -o "$SUM_FILE" 2>/dev/null; then
+		rm -f "$SUM_FILE"
+		write_progress "error" "下载 sha256sums 失败，请检查网络或配置下载加速镜像"
+		return 1
+	fi
+
+	local expected_sha
+	expected_sha="$(awk -v f="$asset_name" '$2 == "*"f || $2 == f {print $1; exit}' "$SUM_FILE")"
+	if [ -z "$expected_sha" ] || [ "${#expected_sha}" -ne 64 ]; then
+		rm -f "$SUM_FILE"
+		write_progress "error" "sha256sums 中未找到 ${asset_name} 的有效校验值，已中止升级"
+		return 1
+	fi
+
+	write_progress "downloading" "正在下载固件 ${asset_name}（$((asset_size / 1048576)) MiB）..."
+	if ! curl -fsSL --connect-timeout 15 --max-time 600 "$dl_img_url" -o "$IMG_FILE" 2>/dev/null; then
+		rm -f "$IMG_FILE" "$SUM_FILE"
+		write_progress "error" "固件下载失败，请检查网络稳定性或配置镜像加速"
+		return 1
+	fi
+
+	write_progress "verifying" "正在执行 SHA256 完整性校验..."
+	local actual_sha
+	actual_sha="$(sha256sum "$IMG_FILE" | awk '{print $1}')"
+	if [ "$actual_sha" != "$expected_sha" ]; then
+		rm -f "$IMG_FILE" "$SUM_FILE"
+		write_progress "error" "SHA256 校验失败（期望 ${expected_sha}，实际 ${actual_sha}），已自动删除损坏固件"
+		return 1
+	fi
+
+	write_progress "verifying" "正在执行 sysupgrade 机型兼容性预检..."
+	if ! sysupgrade -T "$IMG_FILE" >/dev/null 2>&1; then
+		rm -f "$IMG_FILE" "$SUM_FILE"
+		write_progress "error" "sysupgrade -T 机型校验未通过，固件与本机不兼容，已自动删除"
+		return 1
+	fi
+
+	write_progress "flashing" "校验全部通过！即将刷入 ${latest} 并自动重启（约需 2~3 分钟，请勿断电）..."
+	logger -t rtl9617c-ota "Verified ${asset_name} (sha256=${actual_sha}), starting sysupgrade (keep_config=${KEEP_CONFIG})"
+
+	# 延迟 2 秒后执行 sysupgrade，确保 LuCI 前端收到 flashing 状态回执
+	if [ "$KEEP_CONFIG" = "0" ]; then
+		(sleep 2; sysupgrade -n "$IMG_FILE") </dev/null >/dev/null 2>&1 &
+	else
+		(sleep 2; sysupgrade "$IMG_FILE") </dev/null >/dev/null 2>&1 &
+	fi
+	return 0
+}
+
+cmd_cron() {
+	load_uci
+	local cron_file="/etc/crontabs/root"
+	mkdir -p /etc/crontabs
+	[ -f "$cron_file" ] || touch "$cron_file"
+
+	# 先清理旧的 rtl9617c-ota 条目
+	grep -v '# rtl9617c-ota$' "$cron_file" > "${cron_file}.tmp" 2>/dev/null || true
+
+	if [ "$AUTO_CHECK" = "1" ] || [ "$AUTO_UPGRADE" = "1" ]; then
+		# 仅允许安全 5 字段 cron 表达式（数字、*、/、-、, 与空格）
+		if printf '%s' "$CHECK_CRON" | grep -Eq '^[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+$'; then
+			printf '%s /usr/sbin/rtl9617c-ota auto >/dev/null 2>&1 # rtl9617c-ota\n' "$CHECK_CRON" >> "${cron_file}.tmp"
+		else
+			printf '30 4 * * 6 /usr/sbin/rtl9617c-ota auto >/dev/null 2>&1 # rtl9617c-ota\n' >> "${cron_file}.tmp"
+		fi
+	fi
+
+	mv "${cron_file}.tmp" "$cron_file"
+	if [ -x /etc/init.d/cron ]; then
+		/etc/init.d/cron enable >/dev/null 2>&1 || true
+		/etc/init.d/cron restart >/dev/null 2>&1 || true
+	fi
+	return 0
+}
+
+cmd_auto() {
+	load_uci
+	[ "$AUTO_CHECK" = "1" ] || [ "$AUTO_UPGRADE" = "1" ] || return 0
+	cmd_check >/dev/null 2>&1 || return 1
+	if [ "$AUTO_UPGRADE" = "1" ]; then
+		local has_update
+		has_update="$(jsonfilter -i "$STATUS_FILE" -e '@.has_update' 2>/dev/null || echo 'false')"
+		if [ "$has_update" = "true" ]; then
+			logger -t rtl9617c-ota "Auto-upgrade triggered by schedule"
+			cmd_upgrade
+		fi
+	fi
+	return 0
+}
+
+case "${1:-}" in
+	check)   cmd_check ;;
+	upgrade) cmd_upgrade "${2:-}" ;;
+	cron)    cmd_cron ;;
+	auto)    cmd_auto ;;
+	*)
+		echo "Usage: $0 {check|upgrade [force]|auto|cron}" >&2
+		exit 1
+		;;
+esac

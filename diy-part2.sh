@@ -28,14 +28,17 @@ else
 fi
 
 # ---------------------------------------------------------
-# 2. 为 Go 守护进程注入运行时内存上限（极大降低 RSS 峰值）
-#    使用 procd_append_param env，避免覆盖上游已有的 procd_set_param env 变量
+# 2. 为 Go 守护进程注入运行时内存与并发上限（极大降低 RSS 峰值）
+#    ★ 必须插在 procd_close_instance 之前，避免被上游的 procd_set_param env 覆盖
+#      （例如 tailscale.init 中 procd_set_param env TS_DEBUG_FIREWALL_MODE 位于 command 之后）。
+#    GOMAXPROCS=2 可将 Go 每 P 内存分配缓存（mcache）减半，同时在四核 ARM64 上仍轻松跑满千兆隧道。
 # ---------------------------------------------------------
 inject_go_memlimit() {
   local init_file="$1"
   local gogc="$2"
   local memlimit="$3"
-  local label="$4"
+  local maxprocs="$4"
+  local label="$5"
 
   if [ ! -f "$init_file" ]; then
     echo "::warning::未找到 ${label} init 脚本: ${init_file}，跳过内存参数注入"
@@ -47,24 +50,24 @@ inject_go_memlimit() {
     return 0
   fi
 
-  if grep -q 'procd_set_param command' "$init_file"; then
-    sed -i "/procd_set_param command/a\\	procd_append_param env GOGC=${gogc} GOMEMLIMIT=${memlimit}" "$init_file"
+  if grep -q 'procd_close_instance' "$init_file"; then
+    sed -i "s|^\([[:space:]]*\)procd_close_instance|\1procd_append_param env GOMAXPROCS=${maxprocs} GOGC=${gogc} GOMEMLIMIT=${memlimit}\n\1procd_close_instance|" "$init_file"
     if grep -q "GOMEMLIMIT=${memlimit}" "$init_file"; then
-      echo "✅ 已向 ${label} 注入内存控制: GOGC=${gogc} GOMEMLIMIT=${memlimit}"
+      echo "✅ 已向 ${label} 注入内存控制: GOMAXPROCS=${maxprocs} GOGC=${gogc} GOMEMLIMIT=${memlimit}"
     else
       echo "::error::向 ${init_file} 注入 GOMEMLIMIT 失败"
       exit 1
     fi
   else
-    echo "::warning::${init_file} 中未匹配到 procd_set_param command，请人工核对上游脚本格式"
+    echo "::warning::${init_file} 中未匹配到 procd_close_instance，请人工核对上游脚本格式"
   fi
 }
 
-# Tailscale：将 Go 堆驻留压至 32MiB 以内（嵌入式路由推荐值，兼顾组网/子网路由稳定性）
-inject_go_memlimit "feeds/packages/net/tailscale/files/tailscale.init" "20" "32MiB" "tailscale"
+# Tailscale：将 Go 堆驻留压至 28MiB 以内，并发线程限制为 2（上游已含 TS_NO_LOGS_NO_SUPPORT=true）
+inject_go_memlimit "feeds/packages/net/tailscale/files/tailscale.init" "15" "28MiB" "2" "tailscale"
 
-# Cloudflared（Cloudflare 零信任隧道）：将 Go 堆驻留压至 28MiB 以内
-inject_go_memlimit "feeds/packages/net/cloudflared/files/cloudflared.init" "20" "28MiB" "cloudflared"
+# Cloudflared（Cloudflare 零信任隧道）：将 Go 堆驻留压至 24MiB 以内，配合默认 http2 协议大幅降低内存
+inject_go_memlimit "feeds/packages/net/cloudflared/files/cloudflared.init" "15" "24MiB" "2" "cloudflared"
 
 # ---------------------------------------------------------
 # 2.5 修复 ttyd 1.7.7 在 libwebsockets 5.1.0 下启动 50ms 后立即退出的上游 Bug
@@ -84,12 +87,30 @@ if [ -d "$TTYD_PKG_DIR" ] && [ -f "$TTYD_PATCH_SRC" ]; then
 fi
 
 # ---------------------------------------------------------
-# 3. 校验 files/ 定制覆盖层权限与完整性
+# 3. 校验 files/ 定制覆盖层权限与 OTA 版本/仓库信息写入
 # ---------------------------------------------------------
 if [ -d "files/etc/uci-defaults" ]; then
   chmod +x files/etc/uci-defaults/*
   echo "✅ 已赋予 uci-defaults 可执行权限:"
   ls -l files/etc/uci-defaults/
+fi
+
+for f in files/usr/sbin/rtl9617c-ota files/usr/share/rpcd/ucode/luci.rtl9617c-ota; do
+  if [ -f "$f" ]; then
+    chmod +x "$f"
+    echo "✅ 已赋予可执行权限: $f"
+  fi
+done
+
+if [ -n "${RELEASE_TAG:-}" ]; then
+  mkdir -p files/etc
+  printf '%s\n' "$RELEASE_TAG" > files/etc/rtl9617c-ota-version
+  echo "✅ 已写入固件 OTA 版本号: ${RELEASE_TAG}"
+fi
+
+if [ -n "${GITHUB_REPOSITORY:-}" ] && [ -f "files/etc/config/rtl9617c_ota" ]; then
+  sed -i "s|option repo .*|option repo '${GITHUB_REPOSITORY}'|" files/etc/config/rtl9617c_ota
+  echo "✅ 已绑定 OTA 默认仓库: ${GITHUB_REPOSITORY}"
 fi
 
 if [ -f "files/etc/sysctl.d/99-rtl9617c-memopt.conf" ]; then

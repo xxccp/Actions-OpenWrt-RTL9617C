@@ -1,0 +1,14 @@
+{
+	"admin/system/rtl9617c-ota": {
+		"title": "OTA 在线升级",
+		"order": 75,
+		"action": {
+			"type": "view",
+			"path": "system/rtl9617c-ota"
+		},
+		"depends": {
+			"acl": [ "luci-app-rtl9617c-ota" ],
+			"uci": { "rtl9617c_ota": true }
+		}
+	}
+}

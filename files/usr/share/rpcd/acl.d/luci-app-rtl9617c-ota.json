@@ -1,0 +1,17 @@
+{
+	"luci-app-rtl9617c-ota": {
+		"description": "Grant access to RTL9617C GitHub Releases OTA firmware updater",
+		"read": {
+			"uci": [ "rtl9617c_ota" ],
+			"ubus": {
+				"luci.rtl9617c-ota": [ "info", "check" ]
+			}
+		},
+		"write": {
+			"uci": [ "rtl9617c_ota" ],
+			"ubus": {
+				"luci.rtl9617c-ota": [ "start_upgrade", "sync_cron" ]
+			}
+		}
+	}
+}

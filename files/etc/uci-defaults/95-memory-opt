@@ -1,13 +1,13 @@
 #!/bin/sh
-# 首启运行内存最大化控制脚本（执行完成后由 OpenWrt 自动删除）
+# 首启运行内存最大化控制与 OTA 定时任务初始化脚本（执行完成后由 OpenWrt 自动删除）
 
-# 1. 配置 ZRAM 压缩交换（按物理内存 30% 动态计算，限定 64~192 MiB）
+# 1. 配置 ZRAM 压缩交换（按物理内存 50% 动态计算，限定 128~256 MiB；ZRAM 按需分配，空闲占 0 KB 物理内存）
 if [ -r /proc/meminfo ]; then
 	MEM_KB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
 	if [ -n "$MEM_KB" ] && [ "$MEM_KB" -gt 0 ] 2>/dev/null; then
-		ZRAM_MB=$(( (MEM_KB / 1024) * 30 / 100 ))
-		[ "$ZRAM_MB" -lt 64 ] && ZRAM_MB=64
-		[ "$ZRAM_MB" -gt 192 ] && ZRAM_MB=192
+		ZRAM_MB=$(( (MEM_KB / 1024) * 50 / 100 ))
+		[ "$ZRAM_MB" -lt 128 ] && ZRAM_MB=128
+		[ "$ZRAM_MB" -gt 256 ] && ZRAM_MB=256
 		uci -q set system.@system[0].zram_size_mb="$ZRAM_MB"
 	fi
 fi
@@ -16,8 +16,8 @@ fi
 if [ -r /sys/block/zram0/comp_algorithm ]; then
 	ALGOS=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)
 	case " $ALGOS " in
-		*" zstd "*|*" [zstd] "*)     uci -q set system.@system[0].zram_comp_algo='zstd' ;;
-		*" lz4 "*|*" [lz4] "*)       uci -q set system.@system[0].zram_comp_algo='lz4' ;;
+		*" zstd "*|*" [zstd] "*)       uci -q set system.@system[0].zram_comp_algo='zstd' ;;
+		*" lz4 "*|*" [lz4] "*)         uci -q set system.@system[0].zram_comp_algo='lz4' ;;
 		*" lzo-rle "*|*" [lzo-rle] "*) uci -q set system.@system[0].zram_comp_algo='lzo-rle' ;;
 	esac
 fi
@@ -26,20 +26,30 @@ fi
 uci -q set system.@system[0].log_size='32'
 uci -q commit system
 
-# 2. 限制 uHTTPd 并发连接数，避免 LuCI 请求突增引起内存峰值
+# 2. 限制 uHTTPd 并发连接与保活时长，避免 LuCI 请求突增引起内存峰值
 if uci -q get uhttpd.main >/dev/null 2>&1; then
 	uci -q set uhttpd.main.max_requests='3'
-	uci -q set uhttpd.main.max_connections='32'
+	uci -q set uhttpd.main.max_connections='24'
+	uci -q set uhttpd.main.http_keepalive='5'
 	uci -q commit uhttpd
 fi
 
 # 3. 收敛 dnsmasq 缓存规模（启用 OxiDNS 后由 OxiDNS 主导缓存，避免双份缓存占内存）
 if uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
-	uci -q set dhcp.@dnsmasq[0].cachesize='500'
+	uci -q set dhcp.@dnsmasq[0].cachesize='150'
 	uci -q commit dhcp
 fi
 
-# 4. 按硬件与按需原则关闭未配置的可选后台服务（零空闲常驻占用）
+# 4. Cloudflared 默认选用低内存的 http2 协议（比默认 4 路 QUIC 省约 25~35 MiB 内存，用户可在 LuCI 自由改回 quic）
+if uci -q get cloudflared.config >/dev/null 2>&1; then
+	CUR_PROTO=$(uci -q get cloudflared.config.protocol || true)
+	if [ -z "$CUR_PROTO" ]; then
+		uci -q set cloudflared.config.protocol='http2'
+		uci -q commit cloudflared
+	fi
+fi
+
+# 5. 按硬件与按需原则关闭未配置的可选后台服务（零空闲常驻占用）
 BOARD=""
 [ -r /tmp/sysinfo/board_name ] && BOARD=$(cat /tmp/sysinfo/board_name 2>/dev/null)
 
@@ -59,5 +69,10 @@ for svc in rtp2httpd msd_lite udpxy; do
 		"/etc/init.d/${svc}" disable >/dev/null 2>&1 || true
 	fi
 done
+
+# 6. 初始化 OTA 定时检查任务（写入 crontab，零常驻内存）
+if [ -x /usr/sbin/rtl9617c-ota ]; then
+	/usr/sbin/rtl9617c-ota cron >/dev/null 2>&1 || true
+fi
 
 exit 0

@@ -15,7 +15,7 @@
 | Workflow | 用途 | 使用场景 |
 |---|---|---|
 | **[Toolchain Builder](.github/workflows/toolchain-builder.yml)** | 单独编译 `tools/` 与交叉工具链并写入 `toolchain-v3-<指纹>` 缓存 | 首次初始化、上游升级 GCC / `toolchain/` 或缓存失效时 |
-| **[RTL9617C OpenWrt Builder](.github/workflows/openwrt-builder.yml)** | 复用工具链与 `dl` 缓存编译单机型/全机型固件并发布至 Release | 日常出包与版本迭代 |
+| **[RTL9617C OpenWrt Builder](.github/workflows/openwrt-builder.yml)** | 默认 `profile=all` 复用缓存编译全部 10 款机型并发布至 Release；**每周六 01:00（北京时间）自动运行** | 自动周更出包或手动单机型编译 |
 | **[Update Checker](.github/workflows/update-checker.yml)** | 每 6 小时巡检 `lyq1996/rtl9617c-openwrt@refactor` 新提交（仅提醒，不自动触发构建） | 跟踪上游内核与驱动更新 |
 
 > 两个构建工作流共用 [`.github/scripts/toolchain-fingerprint.sh`](.github/scripts/toolchain-fingerprint.sh) 计算工具链指纹，命中缓存后可直接跳过 20~40 分钟的 tools 与工具链编译阶段。所有 GitHub Actions 均已升级至原生 **Node.js 24** 版本。
@@ -68,6 +68,7 @@
 | **Tailscale** | `tailscale`、`luci-app-tailscale-community` | 单二进制含 CLI，联动 Vantage 首页卡片，已注入 Go 运行内存上限 |
 | **DDNS (Cloudflare v4)** | `ddns-scripts`、`ddns-scripts-cloudflare`、`luci-app-ddns`、`curl` | 原生提供 `cloudflare.com-v4` 动态域名解析 |
 | **WireGuard 服务** | `kmod-wireguard`、`wireguard-tools`、`luci-proto-wireguard` | Linux 内核态原生 VPN，用户空间零常驻内存 |
+| **原生 OTA 在线升级** | `/usr/sbin/rtl9617c-ota` + LuCI（系统 → OTA 在线升级） | 纯 `ucode`/JS + `cron`，**零常驻内存**；自动匹配本机 `sysupgrade.itb`，支持加速镜像、SHA256 + `sysupgrade -T` 双重校验与定时自动升级 |
 
 ---
 
@@ -78,10 +79,10 @@
 | 层级 | 具体措施 | 实现位置 |
 |---|---|---|
 | **1. 纯现代零膨胀栈** | 彻底移除 `sing-box`/`homeproxy`、`zerotier`、`frpc`、`gecoosac`、`filebrowser`、`docker`、`argon`、`dnsmasq-full`、`iptables-nft`/`ipset` 以及旧版 Lua LuCI（`luci-compat` / `luci-lua-runtime` / `ucode-mod-lua`），全部组件 100% 运行在现代 `ucode` + `nftables` | [`configs/rtl9617c.config`](configs/rtl9617c.config)、[`.github/required-packages.txt`](.github/required-packages.txt) |
-| **2. Go 运行时堆硬控** | 构建阶段向 `tailscale.init` 注入 `GOGC=20 GOMEMLIMIT=32MiB`，向 `cloudflared.init` 注入 `GOGC=20 GOMEMLIMIT=28MiB`，显著压低两个 Go 守护进程的 RSS 常驻与 GC 峰值 | [`diy-part2.sh`](diy-part2.sh) |
-| **3. 动态 ZRAM 压缩缓冲** | 内置 `zram-swap` + `kmod-zram`，首次开机自动按物理内存 30%（64~192 MiB）配置并优先启用 `zstd` 压缩，在多服务并发时提供 2.5~3x 压缩缓冲防止 OOM | [`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt) |
-| **4. 内核 VM 与连接跟踪调优** | 设置 `vm.swappiness=20`、`vm.vfs_cache_pressure=150`、`vm.min_free_kbytes=8192`、`nf_conntrack_max=16384` 及缩短空闲连接回收时间，依托 RTL9617C 硬件流表卸载避免 slab 膨胀 | [`files/etc/sysctl.d/99-rtl9617c-memopt.conf`](files/etc/sysctl.d/99-rtl9617c-memopt.conf) |
-| **5. 硬件感知与按需启停** | 限制 `uhttpd` 并发（`max_requests=3`、`max_connections=32`）、收敛 `dnsmasq` 缓存与 32 KiB 环形日志；非 TYFZA1 机型自动禁用 `openwrt-fttr`，未配置的 IPTV 代理后端默认关闭自启 | [`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt) |
+| **2. Go 运行时堆与线程硬控** | 构建阶段向 `tailscale.init`（`procd_close_instance` 前）注入 `GOMAXPROCS=2 GOGC=15 GOMEMLIMIT=28MiB`，向 `cloudflared.init` 注入 `GOMAXPROCS=2 GOGC=15 GOMEMLIMIT=24MiB` 并默认启用 `http2` 协议，显著压低 Go 进程 RSS 常驻与 mcache 开销 | [`diy-part2.sh`](diy-part2.sh)、[`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt) |
+| **3. 动态 ZRAM 压缩缓冲** | 内置 `zram-swap` + `kmod-zram`，首次开机自动按物理内存 50%（128~256 MiB，按需分配空闲占 0 KB）配置并优先启用 `zstd` 压缩，配套 `vm.page-cluster=0` 消除预读浪费 | [`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt)、[`files/etc/sysctl.d/99-rtl9617c-memopt.conf`](files/etc/sysctl.d/99-rtl9617c-memopt.conf) |
+| **4. 内核 VM 与 TCP 内存封顶** | 设置 `vm.swappiness=40`、`vm.vfs_cache_pressure=150`、`vm.min_free_kbytes=8192`、`nf_conntrack_max=16384` 及 `tcp_rmem`/`tcp_wmem`/`tcp_mem` 上限（全局 TCP 内存封顶 64 MiB），防止高并发下载拖垮路由器内存 | [`files/etc/sysctl.d/99-rtl9617c-memopt.conf`](files/etc/sysctl.d/99-rtl9617c-memopt.conf) |
+| **5. 硬件感知与按需启停** | 限制 `uhttpd` 并发（`max_requests=3`、`max_connections=24`、`http_keepalive=5`）、收敛 `dnsmasq` 缓存（150）与 32 KiB 环形日志；非 TYFZA1 机型自动禁用 `openwrt-fttr`，未配置 IPTV 代理默认关闭自启；OTA 采用按需/cron 触发，零常驻内存 | [`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt) |
 
 > **256 MB 内存机型进阶省内存建议**：若无需硬件首包 DPI，可在 `configs/rtl9617c.config` 中注释 `CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2_WITH_DPI` 切换为纯硬件队列模式；`cloudflared` 可追加 `--protocol http2` 或 `--ha-connections 1` 将常驻内存进一步压至 15~22 MB 级别。
 
@@ -94,6 +95,7 @@
 2. 进入 **Actions** → **RTL9617C OpenWrt Builder** → **Run workflow**，在 `profile` 下拉选择对应设备型号（或 `all`），完成后前往 **Releases** 下载 `sysupgrade.itb` / `recovery.itb`。
 
 ### 刷机后常用配置
+- **OTA 在线升级**：前往 **系统 → OTA 在线升级** 可一键检查本仓库最新 GitHub Release 并保留配置升级（支持国内下载加速镜像前缀，如 `https://gh-proxy.com/`）；默认每周六凌晨 04:30 自动检查更新，如需无人值守自动刷机可在页面勾选「启用全自动无人值守 OTA 升级」。也支持 SSH 命令行 `rtl9617c-ota check` / `rtl9617c-ota upgrade`。
 - **OxiDNS**：前往 **服务 → OxiDNS → Core** 一键下载并自动校验 `aarch64-unknown-linux-musl` 核心二进制；若由 OxiDNS 接管主 DNS 解析，建议将 `dnsmasq` 的 `cachesize` 设为 `0` 避免双份缓存。
 - **Cloudflare 零信任 (`cloudflared`)**：前往 **服务 → Cloudflare 零信任隧道** 填入 Tunnel Token 并启用即可。
 - **DDNS (`cloudflare.com-v4`)**：前往 **服务 → 动态 DNS**，服务商选 `cloudflare.com-v4`，域名填 `sub@example.com`（根域名填 `@example.com`），用户名填 `Bearer`，密码填具备 DNS Edit 权限的 Cloudflare API Token。
@@ -114,9 +116,11 @@
 | `configs/rtl9617c.config` / `.config` | 主固件配置（与根目录 `.config` 同步） |
 | `configs/release.config` | 硬件卸载、BBR/CAKE 与 ZRAM 基础叠加配置 |
 | `diy-part1.sh` | 注册 `vantage` feed、拉取 `luci-app-oxidns`、修正上游包名 |
-| `diy-part2.sh` | 设置时区 `Asia/Shanghai`、向 `tailscale` / `cloudflared` 注入 `GOGC` / `GOMEMLIMIT` |
-| `files/etc/sysctl.d/99-rtl9617c-memopt.conf` | 内核 VM / ZRAM / conntrack / socket 内存调优 |
-| `files/etc/uci-defaults/95-memory-opt` | 首启 ZRAM、uHTTPd 并发限制与硬件感知按需启停 |
+| `diy-part2.sh` | 设置时区、注入 `tailscale`/`cloudflared` Go 内存上限、合入 `ttyd` #31418 补丁与写入 OTA 版本戳 |
+| `patches/ttyd/110-run-libuv-loop-directly.patch` | OpenWrt 官方补丁（修复 `ttyd 1.7.7` 在 `libwebsockets 5.1.0` 下启动即退出的问题） |
+| `files/usr/sbin/rtl9617c-ota` + `files/usr/share/rpcd/ucode/luci.rtl9617c-ota` | 原生零常驻内存 OTA 升级引擎与 LuCI `ucode`/JS 页面 |
+| `files/etc/sysctl.d/99-rtl9617c-memopt.conf` | 内核 VM / ZRAM / conntrack / TCP 内存封顶调优 |
+| `files/etc/uci-defaults/95-memory-opt` | 首启 50% ZRAM、uHTTPd/dnsmasq/cloudflared 调优、按需启停与 OTA cron 初始化 |
 | `files/etc/uci-defaults/99-vantage-default-theme` | 锁定 Vantage 为首次开机默认主题 |
 
 ---

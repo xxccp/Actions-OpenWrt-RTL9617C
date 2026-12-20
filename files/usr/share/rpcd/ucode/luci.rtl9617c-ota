@@ -1,0 +1,89 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: MIT
+// Zero-idle-RAM rpcd ucode backend for RTL9617C GitHub Releases OTA updater.
+'use strict';
+
+import { access, popen, readfile } from 'fs';
+import { cursor } from 'uci';
+
+function read_trim(path) {
+	let s = readfile(path);
+	return s != null ? trim(s) : '';
+}
+
+function read_json(path) {
+	let s = readfile(path);
+	if (s == null || trim(s) == '')
+		return null;
+	try {
+		return json(s);
+	} catch (e) {
+		return null;
+	}
+}
+
+function run_capture(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p)
+		return '';
+	let out = p.read('all') || '';
+	p.close();
+	return out;
+}
+
+function rpc_info() {
+	let u = cursor();
+	let board = read_trim('/tmp/sysinfo/board_name') || 'unknown';
+	let profile = replace(board, /[,-]/g, '_');
+	let current_version = read_trim('/etc/rtl9617c-ota-version') || 'unknown';
+	let cached = read_json('/tmp/rtl9617c-ota-status.json');
+	let progress = read_json('/tmp/rtl9617c-ota-progress.json');
+	let running = access('/tmp/rtl9617c-ota.lock', 'r') ? true : false;
+
+	return {
+		ok: true,
+		board,
+		profile,
+		current_version,
+		repo: u.get('rtl9617c_ota', 'main', 'repo') || 'xxccp/Actions-OpenWrt-RTL9617C',
+		mirror: u.get('rtl9617c_ota', 'main', 'mirror') || '',
+		keep_config: (u.get('rtl9617c_ota', 'main', 'keep_config') || '1') == '1',
+		auto_check: (u.get('rtl9617c_ota', 'main', 'auto_check') || '1') == '1',
+		auto_upgrade: (u.get('rtl9617c_ota', 'main', 'auto_upgrade') || '0') == '1',
+		check_cron: u.get('rtl9617c_ota', 'main', 'check_cron') || '30 4 * * 6',
+		running,
+		cached,
+		progress
+	};
+}
+
+function rpc_check() {
+	let out = run_capture('/usr/sbin/rtl9617c-ota check 2>/dev/null');
+	try {
+		return json(out);
+	} catch (e) {
+		return { ok: false, error: '检查更新脚本返回异常' };
+	}
+}
+
+function rpc_start_upgrade(req) {
+	if (access('/tmp/rtl9617c-ota.lock', 'r'))
+		return { ok: false, error: '已有升级任务正在进行中' };
+	let arg = req?.args?.force ? 'force' : '';
+	system(['/bin/sh', '-c', '/usr/sbin/rtl9617c-ota upgrade ' + arg + ' </dev/null >/dev/null 2>&1 &']);
+	return { ok: true };
+}
+
+function rpc_sync_cron() {
+	let rc = system(['/usr/sbin/rtl9617c-ota', 'cron']);
+	return { ok: rc == 0 };
+}
+
+return {
+	'luci.rtl9617c-ota': {
+		info:          { args: {},              call: rpc_info },
+		check:         { args: {},              call: rpc_check },
+		start_upgrade: { args: { force: true }, call: rpc_start_upgrade },
+		sync_cron:     { args: {},              call: rpc_sync_cron }
+	}
+};
