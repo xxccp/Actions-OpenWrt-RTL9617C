@@ -462,8 +462,16 @@ jobs:
       id: compile
       run: |
         cd openwrt
+        # OpenWrt 核心 Rust 工具链会在 staging_dir/host/bin/ 生成不带 aarch64-unknown-linux-musl
+        # 默认 sysroot 的 cargo/rustc；而 rtl9617c-pon-control 的 Makefile 会优先命中它导致 E0463。
+        # 显式传入宿主机 rustup 的 cargo（build-env 已安装 aarch64-unknown-linux-musl target）即可彻底规避。
+        HOST_CARGO="$(command -v cargo)"
+        HOST_RUSTC="$(dirname "$HOST_CARGO")/rustc"
+        echo "Host Rust for rtl9617c-pon-control: ${HOST_CARGO} (sysroot=$("$HOST_RUSTC" --print sysroot))"
         echo "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
+        make -j$(nproc) RTL9617C_CARGO="$HOST_CARGO" \
+          || make -j1 RTL9617C_CARGO="$HOST_CARGO" \
+          || make -j1 V=s RTL9617C_CARGO="$HOST_CARGO"
         echo "status=success" >> "$GITHUB_OUTPUT"
         grep -oE '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_.-]+=y' .config \
           | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
