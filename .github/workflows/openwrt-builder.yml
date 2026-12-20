@@ -1,0 +1,547 @@
+#
+# Realtek RTL9617C (Taurus) 10G-PON OpenWrt 固件构建工作流
+# 参考 dhxdltx/Actions-OpenWrt-RTL9617C 架构深度定制，针对低内存占用与全套 RTL9617C 硬件栈优化
+#
+
+name: RTL9617C OpenWrt Builder
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: '编译源码仓库'
+        required: true
+        default: 'lyq1996/rtl9617c-openwrt'
+        type: choice
+        options:
+          - lyq1996/rtl9617c-openwrt
+          - crysister/rtl9617c-immortalwrt
+      custom_repo:
+        description: '自定义源码 URL（留空则使用上面 source；填写则覆盖，如 https://github.com/user/repo）'
+        required: false
+        default: ''
+      branch:
+        description: '源码分支（auto=按 source 自动匹配：lyq1996→refactor，crysister→master；也可手填覆盖）'
+        required: false
+        default: 'auto'
+      soc:
+        description: 'SoC 平台'
+        required: true
+        default: 'rtl9617c'
+        type: choice
+        options:
+          - rtl9617c
+      profile:
+        description: '机型（单选常用机型，或选 all 编全部 10 款）'
+        required: true
+        default: 'youhua_pt1500_h10_2p5g'
+        type: choice
+        options:
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+          - youhua_pt1570_h10_cu_2p5g
+          - youhua_pt1570_h10_ct_2p5g
+          - tianyi_tyfza1_2p5g
+          - tianyi_tyfza1_4ge
+          - tianyi_tyfza1_2p5g_asic
+          - tianyi_tyfza1_4ge_asic
+          - tianyi_tyfca1_2p5g
+          - youhua_pt1570_r10_4ge
+          - all
+      profile_custom:
+        description: '机型（自定义覆盖，上游新增机型时填写；一般留空）'
+        required: false
+        default: ''
+      config_file:
+        description: '配置文件路径（默认 auto 自动加载 configs/<profile>.config 或 configs/rtl9617c.config）'
+        required: false
+        default: 'auto'
+      upload_release:
+        description: '发布到 GitHub Release'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      reuse_toolchain:
+        description: '复用工具链缓存（命中可省 20~40 分钟）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+env:
+  BUILD_ROOT: /workdir
+  SOURCE: ${{ github.event.inputs.source || 'lyq1996/rtl9617c-openwrt' }}
+  REPO_URL: ${{ github.event.inputs.custom_repo != '' && github.event.inputs.custom_repo || (github.event.inputs.source == 'crysister/rtl9617c-immortalwrt' && 'https://github.com/crysister/rtl9617c-immortalwrt' || 'https://github.com/lyq1996/rtl9617c-openwrt') }}
+  REPO_BRANCH: ${{ (github.event.inputs.branch && github.event.inputs.branch != 'auto') && github.event.inputs.branch || (github.event.inputs.source == 'crysister/rtl9617c-immortalwrt' && 'master' || 'refactor') }}
+
+  FEEDS_CONF: ''
+  CONFIG_FILE: .config
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+
+  SOC: ${{ github.event.inputs.soc || 'rtl9617c' }}
+  PROFILE: ${{ github.event.inputs.profile_custom || github.event.inputs.profile || 'youhua_pt1500_h10_2p5g' }}
+  PROFILE_CUSTOM: ${{ github.event.inputs.profile_custom || '' }}
+  CONFIG_NAME: ${{ github.event.inputs.config_file || 'auto' }}
+
+  UPLOAD_BIN_DIR: false
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: ${{ github.event.inputs.upload_release || 'true' }}
+  REUSE_TOOLCHAIN: ${{ github.event.inputs.reuse_toolchain || 'true' }}
+
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: 环境自检
+      run: |
+        echo "=========================================="
+        echo "RTL9617C OpenWrt 构建参数"
+        echo "=========================================="
+        echo "Source    : ${SOURCE} (${REPO_URL})"
+        echo "Branch    : ${REPO_BRANCH}"
+        echo "SoC       : ${SOC}"
+        echo "Profile   : ${PROFILE}"
+        echo "Config    : ${CONFIG_NAME}"
+        echo "Runner    : $(lsb_release -ds 2>/dev/null || echo unknown)"
+        echo "=========================================="
+        case "${SOC}" in
+          rtl9617c)
+            ALLOWED="youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_h10_ct_2p5g tianyi_tyfza1_2p5g tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic tianyi_tyfca1_2p5g youhua_pt1570_r10_4ge all"
+            ;;
+          *)
+            echo "::error::未知 SoC: ${SOC}（只支持 rtl9617c）"
+            exit 1
+            ;;
+        esac
+        if [ -z "${PROFILE_CUSTOM}" ]; then
+          ok=0
+          for d in $ALLOWED; do [ "$d" = "${PROFILE}" ] && ok=1 && break; done
+          if [ "$ok" != "1" ]; then
+            echo "::error::profile '${PROFILE}' 不属于 ${SOC}，可选：$ALLOWED"
+            exit 1
+          fi
+        else
+          echo "ℹ️ 使用自定义 profile_custom: ${PROFILE}"
+        fi
+
+    - name: 编译环境准备
+      uses: ./.github/actions/build-env
+      with:
+        tz: ${{ env.TZ }}
+
+    - name: Clone source code
+      working-directory: /workdir
+      run: |
+        df -hT "$PWD"
+        git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
+        ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+        cd openwrt
+        echo "上游提交: $(git rev-parse --short HEAD)"
+        git log -1 --pretty=format:'  日期: %ci%n  标题: %s%n'
+
+    - name: Load custom feeds
+      run: |
+        [ -n "$FEEDS_CONF" ] && [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" openwrt/feeds.conf.default
+        chmod +x "$DIY_P1_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+    - name: Update feeds
+      run: |
+        cd openwrt
+        ./scripts/feeds update -a
+        # crysister/rtl9617c-packages 以 git submodule 聚合 12 个 RTL9617C 子仓库，必须递归拉齐并重建索引
+        if [ -f feeds/rtl9617c/.gitmodules ]; then
+          (cd feeds/rtl9617c && git submodule update --init --recursive)
+          ./scripts/feeds update -i
+        fi
+
+    - name: Install feeds
+      run: |
+        cd openwrt
+        ./scripts/feeds install -a
+        for feed in rtl9617c rtl9617c_toys vantage; do
+          if [ -d "feeds/${feed}" ]; then
+            ./scripts/feeds install -a -f -p "${feed}"
+          fi
+        done
+
+    - name: Load custom configuration
+      run: |
+        CFG=""
+        if [ "$CONFIG_NAME" = "auto" ]; then
+          if [ -e "configs/${PROFILE}.config" ]; then
+            CFG="configs/${PROFILE}.config"
+          else
+            CFG="configs/${SOC}.config"
+          fi
+        elif [ -n "$CONFIG_NAME" ]; then
+          CFG="$CONFIG_NAME"
+        fi
+
+        if [ -n "$CFG" ] && [ -e "$CFG" ]; then
+          cp "$CFG" openwrt/.config
+          echo "✅ 已加载配置: $CFG"
+        elif [ -e "$CONFIG_FILE" ] && [ "$(wc -l < "$CONFIG_FILE")" -gt 5 ]; then
+          cp "$CONFIG_FILE" openwrt/.config
+          echo "✅ 已加载配置: $CONFIG_FILE"
+        else
+          echo "::error::找不到可用的配置文件"
+          exit 1
+        fi
+
+        # 叠加 configs/release.config（仅补缺失项，已存在的配置优先）
+        if [ -e configs/release.config ]; then
+          echo "--- 叠加 configs/release.config ---"
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            case "$line" in \#*) continue ;; esac
+            sym="${line%%=*}"
+            grep -qE "^(${sym}=|# ${sym} is not set)" openwrt/.config || echo "$line" >> openwrt/.config
+          done < configs/release.config
+        fi
+
+        if [ -d files ]; then
+          cp -a files openwrt/files
+        fi
+        chmod +x "$DIY_P2_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+    - name: 强制目标平台与机型
+      run: |
+        cd openwrt
+        # 严格走 TARGET_MULTI_PROFILE=y + TARGET_PER_DEVICE_ROOTFS=y + TARGET_DEVICE_* 模式，
+        # 确保 target/linux/rtl9617c/image/Makefile 中按机型定义的 DEVICE_PACKAGES（如 Wi-Fi WFO/rtw89）自动并入
+        sed -i -E "/^CONFIG_TARGET_rtl9617c[=_]|^# CONFIG_TARGET_rtl9617c[ =_]/d" .config
+        sed -i -E "/^CONFIG_TARGET_DEVICE_|^# CONFIG_TARGET_DEVICE_/d" .config
+        sed -i -E "/^CONFIG_TARGET_ALL_PROFILES|^# CONFIG_TARGET_ALL_PROFILES/d" .config
+        sed -i -E "/^CONFIG_TARGET_MULTI_PROFILE|^# CONFIG_TARGET_MULTI_PROFILE/d" .config
+        sed -i -E "/^CONFIG_TARGET_PER_DEVICE_ROOTFS|^# CONFIG_TARGET_PER_DEVICE_ROOTFS/d" .config
+
+        {
+          echo "CONFIG_TARGET_rtl9617c=y"
+          echo "CONFIG_TARGET_rtl9617c_generic=y"
+          if [ "${PROFILE}" = "all" ]; then
+            echo "CONFIG_TARGET_ALL_PROFILES=y"
+            echo "CONFIG_TARGET_MULTI_PROFILE=y"
+            echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+          else
+            echo "CONFIG_TARGET_ALL_PROFILES=n"
+            echo "CONFIG_TARGET_MULTI_PROFILE=y"
+            echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+            echo "CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_rtl9617c_generic_DEVICE_${PROFILE}=\"\""
+          fi
+        } >> .config
+
+        for sym in "CONFIG_TARGET_rtl9617c" "CONFIG_TARGET_rtl9617c_generic"; do
+          n=$(grep -cE "^${sym}=" .config || true)
+          if [ "${n}" -ne 1 ]; then
+            echo "::error::${sym} 在 .config 里出现 ${n} 次（应为 1 次）"
+            grep -nE "^${sym}=" .config
+            exit 1
+          fi
+        done
+
+        echo "✅ 已锁定 target: rtl9617c/generic  device: ${PROFILE}"
+        DC_LOG="${RUNNER_TEMP}/defconfig.log"
+        if ! make defconfig > "${DC_LOG}" 2>&1; then
+          echo "::error::make defconfig 失败"
+          tail -80 "${DC_LOG}" | sed 's/^/::error::  /'
+          exit 1
+        fi
+        tail -10 "${DC_LOG}"
+
+        if grep -q "changes choice state" "${DC_LOG}"; then
+          echo "::error::defconfig 出现 choice state 冲突"
+          grep -n -B2 "changes choice state" "${DC_LOG}" | sed 's/^/::error::  /'
+          exit 1
+        fi
+
+        if [ "${PROFILE}" != "all" ]; then
+          grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 未生效"; exit 1; }
+          grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 未生效"; exit 1; }
+          if ! grep -q "^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y" .config; then
+            echo "::error::设备未被选中: CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
+            grep -oE "^CONFIG_TARGET_DEVICE_rtl9617c_[A-Za-z0-9]+_DEVICE_[A-Za-z0-9_.-]+=y" .config || true
+            exit 1
+          fi
+          EXTRA=$(grep -oE "^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_[A-Za-z0-9_.-]+=y" .config \
+            | sed 's/.*_DEVICE_//; s/=y$//' | grep -vx "${PROFILE}" || true)
+          if [ -n "${EXTRA}" ]; then
+            echo "::error::除 ${PROFILE} 外还勾中了: ${EXTRA}"
+            exit 1
+          fi
+          echo "✅ 单机型 ${PROFILE} 校验通过（PER_DEVICE_ROOTFS=y）"
+        else
+          echo "✅ 全机型模式（all）校验通过"
+        fi
+
+    - name: 校验关键包与防膨胀清单
+      run: |
+        LIST="${{ github.workspace }}/.github/required-packages.txt"
+        if [ ! -f "$LIST" ]; then
+          echo "::error::缺少 ${LIST}"
+          exit 1
+        fi
+
+        CLEAN="$(mktemp)"
+        sed 's/#.*//' "$LIST" | tr -d ' \t\r' | grep -v '^$' > "$CLEAN" || true
+        echo "--- 必选 / 禁装清单 ---"
+        cat "$CLEAN"
+
+        cd openwrt
+        MISS=""
+        BAD=""
+        OK_CNT=0
+        while IFS= read -r p; do
+          [ -z "$p" ] && continue
+          case "$p" in
+            \!*)
+              q="${p#!}"
+              if grep -q "^CONFIG_PACKAGE_${q}=y" .config; then
+                echo "::error::禁止启用的包被激活（内存/冲突防护）: ${q}"
+                BAD="$BAD $q"
+              fi
+              ;;
+            *)
+              if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+                OK_CNT=$((OK_CNT + 1))
+              else
+                MISS="$MISS $p"
+              fi
+              ;;
+          esac
+        done < "$CLEAN"
+        rm -f "$CLEAN"
+
+        if [ -n "$MISS" ]; then
+          echo "::error::defconfig 后以下关键包未生效（被静默剔除或缺失）:$MISS"
+          for m in $MISS; do
+            grep -E "CONFIG_PACKAGE_${m}[= ]" .config || echo "  (符号不存在: $m)"
+          done
+          exit 1
+        fi
+        if [ -n "$BAD" ]; then
+          exit 1
+        fi
+        echo "✅ 关键包与内存防膨胀校验全部通过（必选命中 ${OK_CNT} 项）"
+
+    - name: 计算工具链指纹
+      id: tc
+      run: |
+        bash "$GITHUB_WORKSPACE/.github/scripts/toolchain-fingerprint.sh" /workdir/openwrt
+
+    - name: 恢复工具链缓存
+      id: tc_cache
+      if: env.REUSE_TOOLCHAIN == 'true'
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          /workdir/openwrt/staging_dir/host
+          /workdir/openwrt/staging_dir/toolchain-*
+          /workdir/openwrt/build_dir/toolchain-*
+          /workdir/openwrt/build_dir/host
+        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
+        restore-keys: |
+          toolchain-v2-${{ steps.tc.outputs.fingerprint }}
+          toolchain-${{ steps.tc.outputs.fingerprint }}
+
+    - name: 修正缓存恢复出来的时间戳
+      if: env.REUSE_TOOLCHAIN == 'true' && steps.tc_cache.outputs.cache-matched-key != ''
+      run: |
+        cd /workdir/openwrt
+        DIRS="staging_dir/host build_dir/host"
+        for d in staging_dir/toolchain-* build_dir/toolchain-*; do [ -d "$d" ] && DIRS="$DIRS $d"; done
+
+        FUT=$(date -d 'now + 6 hours' '+%Y-%m-%d %H:%M:%S')
+        echo "戳记统一推进至: ${FUT}"
+
+        find $DIRS -type f \
+          ! -path '*/stamp/*' ! -name '.built*' ! -name '.configured*' \
+          ! -name '.prepared*' ! -name '.installed*' \
+          -exec touch -h {} + 2>/dev/null || true
+
+        find $DIRS \( -path '*/stamp/*' -o -name '.built*' -o -name '.configured*' \
+             -o -name '.prepared*' -o -name '.installed*' \) \
+          -exec touch -h -d "$FUT" {} + 2>/dev/null || true
+
+        for f in staging_dir/.prepared staging_dir/host/.prepared; do
+          if [ -e "$f" ]; then
+            touch -h -d "$FUT" "$f"
+          fi
+        done
+
+        echo "✅ tools 戳记: $(ls staging_dir/host/stamp/.tools_compile_* 2>/dev/null | wc -l) 个"
+        echo "✅ 工具链完成戳: $(ls staging_dir/toolchain-*/stamp/.gcc_final_installed 2>/dev/null | wc -l) 个"
+
+    - name: 工具链复用结果
+      run: |
+        KEY="toolchain-v3-${{ steps.tc.outputs.fingerprint }}"
+        MATCHED="${{ steps.tc_cache.outputs.cache-matched-key }}"
+        HIT="${{ steps.tc_cache.outputs.cache-hit }}"
+        TOOLS_STAMP=$(ls /workdir/openwrt/staging_dir/host/stamp/.tools_compile_* 2>/dev/null | wc -l)
+
+        if [ "$REUSE_TOOLCHAIN" != "true" ]; then
+          STATE="不复用（手动关闭）"
+        elif [ -z "$MATCHED" ]; then
+          STATE="未命中，本次随固件一起编译"
+        elif [ "$HIT" = "true" ]; then
+          STATE="精确命中，tools + 工具链均跳过"
+        else
+          STATE="前缀命中 \`$MATCHED\`"
+        fi
+
+        {
+          echo "### 工具链状态"
+          echo ""
+          echo "- 指纹：\`${{ steps.tc.outputs.fingerprint }}\`"
+          echo "- 状态：$STATE"
+          echo "- tools 完成戳：${TOOLS_STAMP} 个"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: 计算下载缓存 key
+      id: dlkey
+      run: |
+        H=$(LC_ALL=C grep -vE '^[[:space:]]*#|^[[:space:]]*$' /workdir/openwrt/.config \
+            | LC_ALL=C sort | md5sum | cut -c1-16)
+        echo "hash=$H" >> "$GITHUB_OUTPUT"
+        echo "下载缓存 key: dl-$H"
+
+    - name: 缓存下载目录
+      uses: actions/cache@v5
+      with:
+        path: /workdir/openwrt/dl
+        key: dl-${{ steps.dlkey.outputs.hash }}
+        restore-keys: |
+          dl-
+
+    - name: Download package
+      id: package
+      run: |
+        cd openwrt
+        make download -j8
+        # 必须限定 -maxdepth 1，避免误删 dl/go-mod-cache/ 下的小型 .go 源文件
+        find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
+
+    - name: Compile the firmware
+      id: compile
+      run: |
+        cd openwrt
+        echo "$(nproc) thread compile"
+        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo "status=success" >> "$GITHUB_OUTPUT"
+        grep -oE '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_.-]+=y' .config \
+          | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
+          | paste -sd'+' - > DEVICE_NAME || true
+        DN="$(cat DEVICE_NAME 2>/dev/null | tr -d '\r\n')"
+        [ -n "${DN}" ] || DN="${PROFILE}"
+        echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+
+    - name: Save toolchain cache
+      if: >-
+        always() && env.REUSE_TOOLCHAIN == 'true'
+        && steps.tc.outcome == 'success'
+        && steps.tc.outputs.fingerprint != ''
+        && steps.tc_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          /workdir/openwrt/staging_dir/host
+          /workdir/openwrt/staging_dir/toolchain-*
+          /workdir/openwrt/build_dir/toolchain-*
+          /workdir/openwrt/build_dir/host
+        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
+
+    - name: Check space usage
+      if: (!cancelled())
+      run: df -hT
+
+    - name: Upload bin directory
+      uses: actions/upload-artifact@v4
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+      with:
+        name: RTL9617C_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: openwrt/bin
+
+    - name: Organize files
+      id: organize
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      run: |
+        cd openwrt/bin/targets/*/*
+        rm -rf packages
+        echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+        echo "status=success" >> "$GITHUB_OUTPUT"
+
+    - name: Upload firmware directory
+      uses: actions/upload-artifact@v4
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      with:
+        name: RTL9617C_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ env.FIRMWARE }}
+
+    - name: Generate release tag
+      id: tag
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+      run: |
+        echo "release_tag=rtl9617c-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+        {
+          echo "RTL9617C OpenWrt ${SOC} / ${PROFILE} (Memory-Optimized)"
+          echo ""
+          echo "- 源码: ${SOURCE}@${REPO_BRANCH}"
+          echo "- SoC: \`${SOC}\`"
+          echo "- 机型: \`${PROFILE}\`"
+          echo "- 内置应用: RTL9617C 全套插件 + Vantage 主题 + ttyd + OxiDNS + Cloudflared + Tailscale + DDNS(CFv4) + WireGuard + ZRAM/内存调优"
+          echo "- 构建: $(date +'%Y-%m-%d %H:%M:%S %Z')"
+        } > release.txt
+        echo "status=success" >> "$GITHUB_OUTPUT"
+
+    - name: Upload firmware to release
+      uses: softprops/action-gh-release@v2
+      if: steps.tag.outputs.status == 'success' && !cancelled()
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.tag.outputs.release_tag }}
+        body_path: release.txt
+        files: ${{ env.FIRMWARE }}/*
+
+    - name: Delete workflow runs
+      if: (!cancelled())
+      uses: Mattraks/delete-workflow-runs@main
+      with:
+        retain_days: 0
+        keep_minimum_runs: 2
+
+    - name: Remove old Releases
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        gh release list --limit 100 --json tagName,createdAt \
+          --jq 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' > /tmp/old-tags.txt
+        while IFS= read -r tag; do
+          [ -z "$tag" ] && continue
+          echo "删除旧 release: $tag"
+          gh release delete "$tag" --yes --cleanup-tag || echo "警告：$tag 删除失败，跳过"
+        done < /tmp/old-tags.txt

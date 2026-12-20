@@ -1,0 +1,78 @@
+#
+# 上游源码提交巡检（只发提醒，不自动触发构建）
+#
+name: Update Checker
+
+env:
+  REPO_URL: https://github.com/lyq1996/rtl9617c-openwrt
+  REPO_BRANCH: refactor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: 0 */6 * * *
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Get Commit Hash
+      id: getHash
+      run: |
+        git clone --depth 1 "$REPO_URL" -b "$REPO_BRANCH" .
+        HASH=$(git rev-parse HEAD)
+        echo "commitHash=$HASH" >> "$GITHUB_OUTPUT"
+        echo "shortHash=${HASH:0:8}" >> "$GITHUB_OUTPUT"
+        echo "subject=$(git log -1 --pretty=%s)" >> "$GITHUB_OUTPUT"
+        echo "date=$(git log -1 --pretty=%cI)" >> "$GITHUB_OUTPUT"
+
+    - name: Compare Commit Hash
+      id: cacheHash
+      uses: actions/cache@v5
+      with:
+        path: .commitHash
+        key: commitHash_${{ steps.getHash.outputs.commitHash }}
+
+    - name: Save New Commit Hash
+      if: steps.cacheHash.outputs.cache-hit != 'true'
+      env:
+        COMMIT_HASH: ${{ steps.getHash.outputs.commitHash }}
+      run: |
+        echo "${COMMIT_HASH}" | tee .commitHash
+
+    - name: Report update
+      if: steps.cacheHash.outputs.cache-hit != 'true'
+      env:
+        COMMIT_HASH: ${{ steps.getHash.outputs.commitHash }}
+        SHORT_HASH: ${{ steps.getHash.outputs.shortHash }}
+        COMMIT_DATE: ${{ steps.getHash.outputs.date }}
+        COMMIT_SUBJECT: ${{ steps.getHash.outputs.subject }}
+      run: |
+        {
+          echo "## ⚠️ RTL9617C OpenWrt 上游有新的提交"
+          echo ""
+          echo "| 项 | 值 |"
+          echo "| --- | --- |"
+          echo "| 上游 | \`${REPO_URL}\` / \`${REPO_BRANCH}\` |"
+          echo "| 新提交 | \`${COMMIT_HASH}\` |"
+          echo "| 提交时间 | \`${COMMIT_DATE}\` |"
+          echo "| 摘要 | ${COMMIT_SUBJECT//|/\\|} |"
+          echo ""
+          echo "请按需手动触发 [RTL9617C OpenWrt Builder](../../actions/workflows/openwrt-builder.yml) 或 [Toolchain Builder](../../actions/workflows/toolchain-builder.yml)。"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "::warning title=RTL9617C 上游有更新::新提交 ${SHORT_HASH} — ${COMMIT_SUBJECT}"
+
+    - name: Report no change
+      if: steps.cacheHash.outputs.cache-hit == 'true'
+      env:
+        COMMIT_HASH: ${{ steps.getHash.outputs.commitHash }}
+      run: |
+        {
+          echo "## ✅ 上游无变化"
+          echo ""
+          echo "\`${COMMIT_HASH}\` 已检查过，跳过。"
+        } >> "$GITHUB_STEP_SUMMARY"

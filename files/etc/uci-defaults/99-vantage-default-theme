@@ -1,0 +1,12 @@
+#!/bin/sh
+# 锁定 Vantage 为首次开机默认 LuCI 主题（排序靠后以防止被其他脚本覆写回 Bootstrap）
+
+if [ -d /www/luci-static/vantage ]; then
+	uci -q set luci.themes.Vantage='/luci-static/vantage'
+	uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+	uci -q commit luci
+	rm -f /tmp/luci-indexcache* 2>/dev/null || true
+	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
+fi
+
+exit 0

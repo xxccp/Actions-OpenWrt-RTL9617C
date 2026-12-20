@@ -1,0 +1,151 @@
+# 本仓库 defconfig 之后必须为 =y 的关键包与防膨胀/防冲突禁装清单
+#
+# 语法：
+#   pkg_name   -> defconfig 后必须存在 CONFIG_PACKAGE_<pkg_name>=y
+#   !pkg_name  -> defconfig 后必须不启用（防冲突 / 防内存膨胀）
+#   # 开头/空行 -> 忽略
+
+# ===============================================================
+# 1. RTL9617C 全套原生插件与硬件加速栈
+# ===============================================================
+# 10G-PON 核心与管理界面
+rtl9617c-pon-control
+luci-app-rtl9617c-pon
+luci-i18n-rtl9617c-pon-zh-cn
+
+# 双核 800MHz PE0/PE1 协处理器硬件卸载
+rtl9617c-pe-offload
+luci-app-rtl9617c-pe
+luci-i18n-rtl9617c-pe-zh-cn
+
+# 智能硬件流控与首包 DPI (v2；与 v1 互斥)
+luci-app-rtl9617c-qos-v2
+luci-i18n-rtl9617c-qos-v2-zh-cn
+!luci-app-rtl9617c-qos
+
+# IPTV v2 融合套件（PE 0-CPU 多播 + MSD/FCC/RTSP + 代理后端）
+luci-app-rtl9617c-iptv-v2
+luci-i18n-rtl9617c-iptv-v2-zh-cn
+rtl9617c-iptv-m2u-joiner
+rtl9617c-iptv-msd
+
+# 多拨 / 多 WAN 硬件分流
+rtl9617c-mwan-tcn
+luci-app-rtl9617c-multiwan
+luci-i18n-rtl9617c-multiwan-zh-cn
+
+# FTTR 控制中心（来自 feeds/rtl9617c 子模块）
+openwrt-fttr
+luci-app-fttr
+luci-i18n-fttr-zh-cn
+kmod-tyfza1-cane-fpga
+squashfs-tools-unsquashfs
+
+# 原生 FXS 电话口 + H.248 / SIP 语音网关
+audio-support
+kmod-sound-core
+kmod-rtl9617c-fxs
+rtl9617c-fxs-tools
+luci-app-rtl9617c-fxs
+luci-i18n-rtl9617c-fxs-zh-cn
+rtl9617c-fxs-h248
+rtl9617c-fxs-sip
+!rtl9617c-fxs-v90d
+
+# RTL9617C Toys 全部 3 款零补丁插件
+luci-app-rtl9617c-status-temp
+luci-i18n-rtl9617c-status-temp-zh-cn
+luci-app-rtl9617c-client-stats
+luci-i18n-rtl9617c-client-stats-zh-cn
+luci-app-rtl9617c-pon-bridge
+luci-i18n-rtl9617c-pon-bridge-zh-cn
+
+# ===============================================================
+# 2. 用户定制核心插件与主题
+# ===============================================================
+# Vantage 主题 + 实时仪表盘 + Tailscale 看板组件
+luci-theme-vantage
+luci-i18n-vantage-theme-zh-cn
+luci-app-vantage
+luci-i18n-vantage-zh-cn
+luci-app-vantage-tailscale
+luci-i18n-vantage-tailscale-zh-cn
+
+# ttyd 网页终端
+ttyd
+luci-app-ttyd
+luci-i18n-ttyd-zh-cn
+
+# OxiDNS 高性能 Rust DNS 编排界面
+luci-app-oxidns
+luci-i18n-oxidns-zh-cn
+
+# Cloudflare 零信任安全服务 (Cloudflare Tunnel)
+cloudflared
+luci-app-cloudflared
+luci-i18n-cloudflared-zh-cn
+
+# Tailscale 组网
+tailscale
+luci-app-tailscale-community
+luci-i18n-tailscale-community-zh-cn
+
+# DDNS (Cloudflare API v4)
+ddns-scripts
+ddns-scripts-cloudflare
+luci-app-ddns
+luci-i18n-ddns-zh-cn
+curl
+ca-bundle
+
+# WireGuard 原生内核 VPN 服务
+kmod-wireguard
+wireguard-tools
+luci-proto-wireguard
+
+# ===============================================================
+# 3. 硬件卸载、基础网络与内存压缩核心
+# ===============================================================
+luci
+uhttpd
+uhttpd-mod-ubus
+luci-i18n-base-zh-cn
+luci-i18n-firewall-zh-cn
+luci-i18n-package-manager-zh-cn
+dnsmasq
+ip-full
+kmod-nf-flow
+kmod-nft-offload
+kmod-nft-bridge
+kmod-tun
+kmod-tcp-bbr
+kmod-sched-cake
+zram-swap
+kmod-zram
+
+# ===============================================================
+# 4. 严格防内存膨胀 / 防冲突禁装项
+# ===============================================================
+!dnsmasq-full
+!luci-theme-argon
+!luci-compat
+!luci-lua-runtime
+!ucode-mod-lua
+!sing-box
+!sing-box-tiny
+!luci-app-homeproxy
+!zerotier
+!luci-app-zerotier
+!frpc
+!luci-app-frpc
+!gecoosac
+!luci-app-gecoosac
+!luci-app-filebrowser
+!luci-app-squishybird
+!luci-app-pkg-installer
+!docker
+!dockerd
+!luci-app-dockerman
+!docker-compose
+!kmod-ovpn-backports
+!luci-app-airoha-npu

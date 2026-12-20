@@ -1,0 +1,63 @@
+#!/bin/sh
+# 首启运行内存最大化控制脚本（执行完成后由 OpenWrt 自动删除）
+
+# 1. 配置 ZRAM 压缩交换（按物理内存 30% 动态计算，限定 64~192 MiB）
+if [ -r /proc/meminfo ]; then
+	MEM_KB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
+	if [ -n "$MEM_KB" ] && [ "$MEM_KB" -gt 0 ] 2>/dev/null; then
+		ZRAM_MB=$(( (MEM_KB / 1024) * 30 / 100 ))
+		[ "$ZRAM_MB" -lt 64 ] && ZRAM_MB=64
+		[ "$ZRAM_MB" -gt 192 ] && ZRAM_MB=192
+		uci -q set system.@system[0].zram_size_mb="$ZRAM_MB"
+	fi
+fi
+
+# 优先选用高压缩比的 zstd，若内核不支持则依次回退 lz4 / lzo-rle
+if [ -r /sys/block/zram0/comp_algorithm ]; then
+	ALGOS=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)
+	case " $ALGOS " in
+		*" zstd "*|*" [zstd] "*)     uci -q set system.@system[0].zram_comp_algo='zstd' ;;
+		*" lz4 "*|*" [lz4] "*)       uci -q set system.@system[0].zram_comp_algo='lz4' ;;
+		*" lzo-rle "*|*" [lzo-rle] "*) uci -q set system.@system[0].zram_comp_algo='lzo-rle' ;;
+	esac
+fi
+
+# 精简系统环形日志缓存为 32 KiB，减少 tmpfs 占用
+uci -q set system.@system[0].log_size='32'
+uci -q commit system
+
+# 2. 限制 uHTTPd 并发连接数，避免 LuCI 请求突增引起内存峰值
+if uci -q get uhttpd.main >/dev/null 2>&1; then
+	uci -q set uhttpd.main.max_requests='3'
+	uci -q set uhttpd.main.max_connections='32'
+	uci -q commit uhttpd
+fi
+
+# 3. 收敛 dnsmasq 缓存规模（启用 OxiDNS 后由 OxiDNS 主导缓存，避免双份缓存占内存）
+if uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+	uci -q set dhcp.@dnsmasq[0].cachesize='500'
+	uci -q commit dhcp
+fi
+
+# 4. 按硬件与按需原则关闭未配置的可选后台服务（零空闲常驻占用）
+BOARD=""
+[ -r /tmp/sysinfo/board_name ] && BOARD=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+
+# 非 TYFZA1 机型默认停用 openwrt-fttr 守护进程（需使用时可在 LuCI 手动启用）
+case "$BOARD" in
+	*tyfza1*) ;;
+	*)
+		if [ -x /etc/init.d/openwrt-fttr ]; then
+			/etc/init.d/openwrt-fttr disable >/dev/null 2>&1 || true
+		fi
+		;;
+esac
+
+# 可选 IPTV 代理后端默认关闭自启（由 luci-app-rtl9617c-iptv-v2 按用户所选后端统一接管）
+for svc in rtp2httpd msd_lite udpxy; do
+	if [ -x "/etc/init.d/${svc}" ]; then
+		"/etc/init.d/${svc}" disable >/dev/null 2>&1 || true
+	fi
+done
+
+exit 0
