@@ -57,8 +57,9 @@ return view.extend({
 		var rows = [
 			[ '当前设备 / Profile', (info.board || '-') + ' (' + (info.profile || '-') + ')' ],
 			[ '当前固件版本', info.current_version || 'unknown' ],
-			[ '最新 Release 版本', cached.latest_version ? (cached.latest_version + (cached.published_at ? ' (' + cached.published_at + ')' : '')) : '点击「检查更新」获取' ],
+			[ '最新 Release 版本', cached.latest_version ? (cached.latest_version + (cached.published_at ? ' (' + cached.published_at + ')' : '')) : '点击「立即检查更新」获取' ],
 			[ '匹配固件文件', cached.asset_name ? (cached.asset_name + ' · ' + formatBytes(cached.asset_size)) : '-' ],
+			[ '最近拉取通道', cached.via || '-' ],
 			[ '当前状态', statusBadge ]
 		];
 
@@ -176,9 +177,23 @@ return view.extend({
 		o.default = 'xxccp/Actions-OpenWrt-RTL9617C';
 		o.rmempty = false;
 
-		o = s.option(form.Value, 'mirror', '下载加速镜像前缀（可选）',
-			'国内网络直连 GitHub Releases 较慢时可填加速前缀（如 https://gh-proxy.com/），留空则直连 GitHub。');
-		o.placeholder = 'https://gh-proxy.com/';
+		o = s.option(form.Value, 'mirror', 'GitHub 加速代理镜像（防墙推荐）',
+			'防止 GitHub / API 被墙导致无法检查与下载。支持下拉选择常用公共镜像，或手填自建 Cloudflare Worker 加速域名（留空则不走镜像）。');
+		o.value('https://gh-proxy.com/', 'https://gh-proxy.com/（推荐）');
+		o.value('https://ghfast.top/', 'https://ghfast.top/');
+		o.value('https://ghproxy.net/', 'https://ghproxy.net/');
+		o.value('https://v6.gh-proxy.org/', 'https://v6.gh-proxy.org/');
+		o.value('', '留空（不使用加速镜像）');
+		o.default = 'https://gh-proxy.com/';
+		o.rmempty = true;
+
+		o = s.option(form.Flag, 'mirror_fallbacks', '启用多镜像自动容灾切换',
+			'开启后，当首选镜像超时或不可用时，按序自动尝试其余内置 GitHub 代理镜像并最终回退直连。');
+		o.default = '1';
+
+		o = s.option(form.Value, 'proxy', 'HTTP / SOCKS5 代理地址（可选）',
+			'若局域网内已有代理服务，可填如 http://192.168.1.2:7890 或 socks5h://127.0.0.1:10808，填写后将优先通过该代理访问 GitHub。');
+		o.placeholder = 'http://192.168.1.2:7890';
 		o.rmempty = true;
 
 		o = s.option(form.Flag, 'keep_config', '升级时保留配置',

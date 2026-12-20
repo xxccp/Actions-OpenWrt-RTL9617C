@@ -47,6 +47,8 @@ function rpc_info() {
 		current_version,
 		repo: u.get('rtl9617c_ota', 'main', 'repo') || 'xxccp/Actions-OpenWrt-RTL9617C',
 		mirror: u.get('rtl9617c_ota', 'main', 'mirror') || '',
+		mirror_fallbacks: (u.get('rtl9617c_ota', 'main', 'mirror_fallbacks') || '1') == '1',
+		proxy: u.get('rtl9617c_ota', 'main', 'proxy') || '',
 		keep_config: (u.get('rtl9617c_ota', 'main', 'keep_config') || '1') == '1',
 		auto_check: (u.get('rtl9617c_ota', 'main', 'auto_check') || '1') == '1',
 		auto_upgrade: (u.get('rtl9617c_ota', 'main', 'auto_upgrade') || '0') == '1',

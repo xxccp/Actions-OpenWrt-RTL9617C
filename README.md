@@ -15,7 +15,7 @@
 | Workflow | 用途 | 使用场景 |
 |---|---|---|
 | **[Toolchain Builder](.github/workflows/toolchain-builder.yml)** | 单独编译 `tools/` 与交叉工具链并写入 `toolchain-v3-<指纹>` 缓存 | 首次初始化、上游升级 GCC / `toolchain/` 或缓存失效时 |
-| **[RTL9617C OpenWrt Builder](.github/workflows/openwrt-builder.yml)** | 默认 `profile=all` 复用缓存编译全部 10 款机型并发布至 Release；**每周六 01:00（北京时间）自动运行** | 自动周更出包或手动单机型编译 |
+| **[RTL9617C OpenWrt Builder](.github/workflows/openwrt-builder.yml)** | 默认 `profile=all` 编译全部 10 款机型并发布 Release（含 `ota-manifest.json`）；**每周六 01:00（北京时间）仅在检测到上游或本仓库有新提交时才自动构建** | 自动周更（无更新零耗时跳过）或手动立即编译 |
 | **[Update Checker](.github/workflows/update-checker.yml)** | 每 6 小时巡检 `lyq1996/rtl9617c-openwrt@refactor` 新提交（仅提醒，不自动触发构建） | 跟踪上游内核与驱动更新 |
 
 > 两个构建工作流共用 [`.github/scripts/toolchain-fingerprint.sh`](.github/scripts/toolchain-fingerprint.sh) 计算工具链指纹，命中缓存后可直接跳过 20~40 分钟的 tools 与工具链编译阶段。所有 GitHub Actions 均已升级至原生 **Node.js 24** 版本。
@@ -68,7 +68,7 @@
 | **Tailscale** | `tailscale`、`luci-app-tailscale-community` | 单二进制含 CLI，联动 Vantage 首页卡片，已注入 Go 运行内存上限 |
 | **DDNS (Cloudflare v4)** | `ddns-scripts`、`ddns-scripts-cloudflare`、`luci-app-ddns`、`curl` | 原生提供 `cloudflare.com-v4` 动态域名解析 |
 | **WireGuard 服务** | `kmod-wireguard`、`wireguard-tools`、`luci-proto-wireguard` | Linux 内核态原生 VPN，用户空间零常驻内存 |
-| **原生 OTA 在线升级** | `/usr/sbin/rtl9617c-ota` + LuCI（系统 → OTA 在线升级） | 纯 `ucode`/JS + `cron`，**零常驻内存**；自动匹配本机 `sysupgrade.itb`，支持加速镜像、SHA256 + `sysupgrade -T` 双重校验与定时自动升级 |
+| **原生 OTA 在线升级** | `/usr/sbin/rtl9617c-ota` + LuCI（系统 → OTA 在线升级） | 纯 `ucode`/JS + `cron`，**零常驻内存**；内置 GitHub 防墙加速镜像（多镜像自动容灾）+ 可选 HTTP/SOCKS5 代理，经 `ota-manifest.json` 绕过 API 限制，强制 SHA256 + `sysupgrade -T` 双重校验 |
 
 ---
 
@@ -95,7 +95,7 @@
 2. 进入 **Actions** → **RTL9617C OpenWrt Builder** → **Run workflow**，在 `profile` 下拉选择对应设备型号（或 `all`），完成后前往 **Releases** 下载 `sysupgrade.itb` / `recovery.itb`。
 
 ### 刷机后常用配置
-- **OTA 在线升级**：前往 **系统 → OTA 在线升级** 可一键检查本仓库最新 GitHub Release 并保留配置升级（支持国内下载加速镜像前缀，如 `https://gh-proxy.com/`）；默认每周六凌晨 04:30 自动检查更新，如需无人值守自动刷机可在页面勾选「启用全自动无人值守 OTA 升级」。也支持 SSH 命令行 `rtl9617c-ota check` / `rtl9617c-ota upgrade`。
+- **OTA 在线升级（内置 GitHub 防墙代理）**：前往 **系统 → OTA 在线升级** 即可一键检查并保留配置升级；默认已启用 GitHub 加速镜像（`https://gh-proxy.com/`）及多镜像自动容灾（`gh-proxy.com` / `ghfast.top` / `ghproxy.net` / `v6.gh-proxy.org` → 直连），也可填写自建 Cloudflare Worker 镜像或局域网 HTTP/SOCKS5 代理（如 `http://192.168.1.2:7890` / `socks5h://127.0.0.1:10808`）。检查与下载均直接走 Release 中的 `ota-manifest.json`，即使 `api.github.com` 被墙也能稳定升级。默认每周六凌晨 04:30 自动检查，如需无人值守自动刷机可勾选「启用全自动无人值守 OTA 升级」。也支持 SSH 执行 `rtl9617c-ota check` / `rtl9617c-ota upgrade`。
 - **OxiDNS**：前往 **服务 → OxiDNS → Core** 一键下载并自动校验 `aarch64-unknown-linux-musl` 核心二进制；若由 OxiDNS 接管主 DNS 解析，建议将 `dnsmasq` 的 `cachesize` 设为 `0` 避免双份缓存。
 - **Cloudflare 零信任 (`cloudflared`)**：前往 **服务 → Cloudflare 零信任隧道** 填入 Tunnel Token 并启用即可。
 - **DDNS (`cloudflare.com-v4`)**：前往 **服务 → 动态 DNS**，服务商选 `cloudflare.com-v4`，域名填 `sub@example.com`（根域名填 `@example.com`），用户名填 `Bearer`，密码填具备 DNS Edit 权限的 Cloudflare API Token。

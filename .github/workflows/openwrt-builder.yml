@@ -106,7 +106,94 @@ permissions:
   actions: write
 
 jobs:
+  check-upstream:
+    name: 检查上游更新
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_fp: ${{ steps.check.outputs.upstream_fp }}
+      upstream_table: ${{ steps.check.outputs.upstream_table }}
+    steps:
+    - name: 比对上游源码与最近一次 Release 指纹
+      id: check
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        ls_head() {
+          git ls-remote "$1" "refs/heads/$2" 2>/dev/null | awk '{print $1}' | head -n 1
+        }
+
+        SHA_MAIN="$(ls_head "$REPO_URL" "$REPO_BRANCH")"
+        SHA_PKGS="$(ls_head "https://github.com/crysister/rtl9617c-packages.git" "main")"
+        SHA_TOYS="$(ls_head "https://github.com/crysister/rtl9617c-toys.git" "main")"
+        SHA_VANTAGE="$(ls_head "https://github.com/anothaDev/luci-theme-vantage.git" "main")"
+        SHA_OXIDNS="$(ls_head "https://github.com/svenshi/luci-app-oxidns.git" "main")"
+        SHA_SELF="${GITHUB_SHA}"
+
+        if [ -z "$SHA_MAIN" ]; then
+          echo "::error::无法获取主仓库 ${REPO_URL} (${REPO_BRANCH}) 的最新提交"
+          exit 1
+        fi
+
+        FP_RAW=$(printf 'main=%s\npkgs=%s\ntoys=%s\nvantage=%s\noxidns=%s\nself=%s\n' \
+          "$SHA_MAIN" "$SHA_PKGS" "$SHA_TOYS" "$SHA_VANTAGE" "$SHA_OXIDNS" "$SHA_SELF")
+        UPSTREAM_FP=$(printf '%s' "$FP_RAW" | sha256sum | cut -c1-16)
+
+        echo "upstream_fp=${UPSTREAM_FP}" >> "$GITHUB_OUTPUT"
+        {
+          echo "upstream_table<<EOF"
+          echo "- 主源码 (${SOURCE}@${REPO_BRANCH}): \`${SHA_MAIN:0:12}\`"
+          echo "- rtl9617c-packages: \`${SHA_PKGS:0:12}\`"
+          echo "- rtl9617c-toys: \`${SHA_TOYS:0:12}\`"
+          echo "- luci-theme-vantage: \`${SHA_VANTAGE:0:12}\`"
+          echo "- luci-app-oxidns: \`${SHA_OXIDNS:0:12}\`"
+          echo "- 本仓库配置: \`${SHA_SELF:0:12}\`"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "--- 当前上游指纹: ${UPSTREAM_FP} ---"
+        echo "$FP_RAW"
+
+        if [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
+          echo "✅ 手动触发（${GITHUB_EVENT_NAME}），直接进入编译"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # 定时构建（每周六 01:00 北京时间）：与最近一次已发布的 Release 中记录的 upstream-fp 比对
+        LATEST_TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty' 2>/dev/null || true)"
+        LAST_FP=""
+        if [ -n "$LATEST_TAG" ]; then
+          LAST_BODY="$(gh release view "$LATEST_TAG" --json body --jq '.body // empty' 2>/dev/null || true)"
+          LAST_FP="$(printf '%s' "$LAST_BODY" | sed -n 's/.*<!-- upstream-fp:\([0-9a-f]\{16\}\) -->.*/\1/p' | head -n 1)"
+        fi
+
+        echo "最近一次 Release: ${LATEST_TAG:-无} (指纹: ${LAST_FP:-无})"
+
+        if [ -n "$LAST_FP" ] && [ "$LAST_FP" = "$UPSTREAM_FP" ]; then
+          echo "✅ 上游源码与本仓库配置均无更新，跳过本次定时构建"
+          echo "should_build=false" >> "$GITHUB_OUTPUT"
+          {
+            echo "## ✅ 上游无更新，跳过本周定时构建"
+            echo ""
+            echo "- 当前上游指纹：\`${UPSTREAM_FP}\`（与 Release \`${LATEST_TAG}\` 一致）"
+            echo "- 如需强制重新编译，请在 Actions 页面手动点击 **Run workflow**。"
+          } >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "🚀 检测到上游或本仓库存在新提交（${LAST_FP:-首次} -> ${UPSTREAM_FP}），启动自动构建！"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "## 🚀 检测到上游更新，启动每周定时自动构建"
+            echo ""
+            echo "- 指纹变化：\`${LAST_FP:-无}\` → \`${UPSTREAM_FP}\`"
+            echo "- 主源码：\`${SHA_MAIN:0:12}\` | packages：\`${SHA_PKGS:0:12}\` | toys：\`${SHA_TOYS:0:12}\` | vantage：\`${SHA_VANTAGE:0:12}\` | oxidns：\`${SHA_OXIDNS:0:12}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+
   build:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
 
     steps:
@@ -534,12 +621,58 @@ jobs:
         name: RTL9617C_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
 
-    - name: Generate release tag
+    - name: Generate release tag & OTA manifest
       id: tag
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+      env:
+        UPSTREAM_FP: ${{ needs.check-upstream.outputs.upstream_fp }}
+        UPSTREAM_TABLE: ${{ needs.check-upstream.outputs.upstream_table }}
       run: |
         TAG="${RELEASE_TAG:-rtl9617c-$(date +"%Y.%m.%d-%H%M")}"
         echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+        # 生成 ota-manifest.json 一并随 Release 发布：
+        # 路由器端 OTA 可直接通过任意 GitHub 加速镜像拉取 releases/latest/download/ota-manifest.json，
+        # 即使 api.github.com 被墙或触发限流也能稳定完成版本检查与固件下载。
+        python3 - "$FIRMWARE" "$TAG" "$GITHUB_REPOSITORY" <<'PY'
+        import hashlib, json, pathlib, re, sys
+        from datetime import datetime, timezone, timedelta
+
+        fw_dir = pathlib.Path(sys.argv[1])
+        tag = sys.argv[2]
+        repo = sys.argv[3]
+        base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+
+        assets = {}
+        for f in sorted(fw_dir.glob("*-squashfs-sysupgrade.itb")):
+            m = re.search(r"rtl9617c-generic-([A-Za-z0-9_.-]+)-squashfs-sysupgrade\.itb$", f.name)
+            if not m:
+                continue
+            profile = m.group(1)
+            h = hashlib.sha256()
+            with f.open("rb") as fp:
+                for chunk in iter(lambda: fp.read(65536), b""):
+                    h.update(chunk)
+            assets[profile] = {
+                "name": f.name,
+                "url": f"{base_dl}/{f.name}",
+                "size": f.stat().st_size,
+                "sha256": h.hexdigest(),
+            }
+
+        tz_cst = timezone(timedelta(hours=8))
+        manifest = {
+            "tag_name": tag,
+            "published_at": datetime.now(tz_cst).isoformat(timespec="seconds"),
+            "repo": repo,
+            "sha256sums_url": f"{base_dl}/sha256sums",
+            "assets": assets,
+        }
+        out = fw_dir / "ota-manifest.json"
+        out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        print(f"✅ 已生成 {out}（收录 {len(assets)} 款机型）")
+        PY
+
         {
           echo "RTL9617C OpenWrt ${SOC} / ${PROFILE} (Memory-Optimized + OTA)"
           echo ""
@@ -547,8 +680,17 @@ jobs:
           echo "- 源码: ${SOURCE}@${REPO_BRANCH}"
           echo "- SoC: \`${SOC}\`"
           echo "- 机型: \`${PROFILE}\`"
-          echo "- 内置应用: RTL9617C 全套插件 + Vantage 主题 + ttyd(已修 libwebsockets 5.1) + OxiDNS + Cloudflared + Tailscale + DDNS(CFv4) + WireGuard + 原生 OTA 在线升级 + 深度内存/ZRAM调优"
+          echo "- 内置应用: RTL9617C 全套插件 + Vantage 主题 + ttyd(已修 libwebsockets 5.1) + OxiDNS + Cloudflared + Tailscale + DDNS(CFv4) + WireGuard + 原生 OTA 在线升级(支持 GitHub 代理) + 深度内存/ZRAM调优"
           echo "- 构建: $(date +'%Y-%m-%d %H:%M:%S %Z')"
+          if [ -n "${UPSTREAM_TABLE:-}" ]; then
+            echo ""
+            echo "### 上游提交快照"
+            echo "${UPSTREAM_TABLE}"
+          fi
+          if [ -n "${UPSTREAM_FP:-}" ]; then
+            echo ""
+            echo "<!-- upstream-fp:${UPSTREAM_FP} -->"
+          fi
         } > release.txt
         echo "status=success" >> "$GITHUB_OUTPUT"
 

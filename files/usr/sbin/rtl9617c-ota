@@ -1,7 +1,7 @@
 #!/bin/sh
 #
-# RTL9617C 原生零常驻内存 OTA 在线升级工具
-# 支持从 GitHub Releases 自动匹配当前机型 sysupgrade.itb，强制 SHA256 + sysupgrade -T 校验
+# RTL9617C 原生零常驻内存 OTA 在线升级工具（支持 GitHub 防墙加速镜像自动容灾 + HTTP/SOCKS5 代理）
+# 自动匹配当前机型 sysupgrade.itb，强制 SHA256 + sysupgrade -T 双重校验
 #
 # 用法：
 #   rtl9617c-ota check            检查最新 Release 并缓存结果
@@ -18,6 +18,9 @@ LOCK_DIR="/tmp/rtl9617c-ota.lock"
 IMG_FILE="/tmp/ota-sysupgrade.itb"
 SUM_FILE="/tmp/ota-sha256sums"
 VERSION_FILE="/etc/rtl9617c-ota-version"
+
+# 内置备用 GitHub 加速镜像列表（仅在启用 mirror_fallbacks=1 时按序容灾）
+BUILTIN_MIRRORS="https://gh-proxy.com/ https://ghfast.top/ https://ghproxy.net/ https://v6.gh-proxy.org/"
 
 json_escape() {
 	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | tr '\r\n' '  '
@@ -52,9 +55,23 @@ get_current_version() {
 	fi
 }
 
+normalize_mirror() {
+	local m="$1"
+	[ -z "$m" ] && return 0
+	if ! printf '%s' "$m" | grep -Eq '^https?://[A-Za-z0-9._:/-]+$'; then
+		return 0
+	fi
+	case "$m" in
+		*/) printf '%s' "$m" ;;
+		*)  printf '%s/' "$m" ;;
+	esac
+}
+
 load_uci() {
 	REPO="$(uci -q get rtl9617c_ota.main.repo || echo 'xxccp/Actions-OpenWrt-RTL9617C')"
-	MIRROR="$(uci -q get rtl9617c_ota.main.mirror || true)"
+	MIRROR="$(normalize_mirror "$(uci -q get rtl9617c_ota.main.mirror || true)")"
+	MIRROR_FALLBACKS="$(uci -q get rtl9617c_ota.main.mirror_fallbacks || echo '1')"
+	PROXY="$(uci -q get rtl9617c_ota.main.proxy || true)"
 	KEEP_CONFIG="$(uci -q get rtl9617c_ota.main.keep_config || echo '1')"
 	AUTO_CHECK="$(uci -q get rtl9617c_ota.main.auto_check || echo '1')"
 	AUTO_UPGRADE="$(uci -q get rtl9617c_ota.main.auto_upgrade || echo '0')"
@@ -64,82 +81,155 @@ load_uci() {
 	if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
 		REPO="xxccp/Actions-OpenWrt-RTL9617C"
 	fi
-	# 严格校验 mirror URL 前缀
-	if [ -n "$MIRROR" ]; then
-		if ! printf '%s' "$MIRROR" | grep -Eq '^https?://[A-Za-z0-9._:/-]+$'; then
-			MIRROR=""
-		else
-			# 确保以 / 结尾，便于拼接 https://github.com/...
-			case "$MIRROR" in
-				*/) ;;
-				*) MIRROR="${MIRROR}/" ;;
-			esac
+	# 严格校验 HTTP / SOCKS5 代理地址
+	if [ -n "$PROXY" ]; then
+		if ! printf '%s' "$PROXY" | grep -Eq '^(http|https|socks5|socks5h)://[A-Za-z0-9._:@/-]+$'; then
+			PROXY=""
 		fi
 	fi
 }
 
-apply_mirror() {
+curl_fetch() {
 	local url="$1"
-	if [ -n "$MIRROR" ]; then
-		printf '%s%s' "$MIRROR" "$url"
+	local out="$2"
+	local max_time="$3"
+	local extra_hdr="${4:-}"
+	if [ -n "$PROXY" ]; then
+		if [ -n "$extra_hdr" ]; then
+			curl -fsSL -x "$PROXY" --connect-timeout 12 --max-time "$max_time" \
+				-H "$extra_hdr" -H "User-Agent: RTL9617C-OpenWrt-OTA" \
+				"$url" -o "$out" 2>/dev/null
+		else
+			curl -fsSL -x "$PROXY" --connect-timeout 12 --max-time "$max_time" \
+				-H "User-Agent: RTL9617C-OpenWrt-OTA" \
+				"$url" -o "$out" 2>/dev/null
+		fi
 	else
-		printf '%s' "$url"
+		if [ -n "$extra_hdr" ]; then
+			curl -fsSL --connect-timeout 12 --max-time "$max_time" \
+				-H "$extra_hdr" -H "User-Agent: RTL9617C-OpenWrt-OTA" \
+				"$url" -o "$out" 2>/dev/null
+		else
+			curl -fsSL --connect-timeout 12 --max-time "$max_time" \
+				-H "User-Agent: RTL9617C-OpenWrt-OTA" \
+				"$url" -o "$out" 2>/dev/null
+		fi
 	fi
+}
+
+# 生成待尝试的通道列表（每行一个：DIRECT 表示直连或走 PROXY，其余为镜像前缀）
+list_channels() {
+	if [ -n "$PROXY" ]; then
+		echo "DIRECT"
+		[ -n "$MIRROR" ] && echo "$MIRROR"
+		return 0
+	fi
+	[ -n "$MIRROR" ] && echo "$MIRROR"
+	if [ "$MIRROR_FALLBACKS" = "1" ]; then
+		for m in $BUILTIN_MIRRORS; do
+			[ "$m" = "$MIRROR" ] && continue
+			echo "$m"
+		done
+	fi
+	echo "DIRECT"
+}
+
+# 通过镜像/代理链拉取任意 GitHub URL，成功后将命中的通道写入 LAST_VIA
+fetch_github_url() {
+	local raw_url="$1"
+	local out="$2"
+	local max_time="$3"
+	local ch try_url
+	LAST_VIA=""
+	for ch in $(list_channels); do
+		rm -f "$out"
+		if [ "$ch" = "DIRECT" ]; then
+			try_url="$raw_url"
+		else
+			try_url="${ch}${raw_url}"
+		fi
+		if curl_fetch "$try_url" "$out" "$max_time" && [ -s "$out" ]; then
+			if [ "$ch" = "DIRECT" ]; then
+				if [ -n "$PROXY" ]; then
+					LAST_VIA="代理 (${PROXY})"
+				else
+					LAST_VIA="直连 GitHub"
+				fi
+			else
+				LAST_VIA="镜像 (${ch})"
+			fi
+			return 0
+		fi
+	done
+	rm -f "$out"
+	return 1
 }
 
 cmd_check() {
 	load_uci
-	local board profile cur_ver api_url tmp_json
+	local board profile cur_ver manifest_url api_url tmp_json
 	board="$(get_board)"
 	profile="$(get_profile)"
 	cur_ver="$(get_current_version)"
+	manifest_url="https://github.com/${REPO}/releases/latest/download/ota-manifest.json"
 	api_url="https://api.github.com/repos/${REPO}/releases/latest"
-	tmp_json="/tmp/ota-release-api.json"
+	tmp_json="/tmp/ota-release-check.json"
 
-	rm -f "$tmp_json"
-	if ! curl -fsSL --connect-timeout 10 --max-time 25 \
-		-H "Accept: application/vnd.github+json" \
-		-H "User-Agent: RTL9617C-OpenWrt-OTA" \
-		"$api_url" -o "$tmp_json" 2>/dev/null; then
-		printf '{"ok":false,"error":"无法连接 GitHub API（%s），请检查网络或稍后重试"}\n' "$(json_escape "$api_url")"
-		return 1
+	local tag="" published="" notes="" asset_name="" asset_url="" asset_size="0" asset_sha="" sha_url="" via=""
+
+	# 优先通过 GitHub 镜像/代理链拉取 ota-manifest.json（即使 api.github.com 被墙也可稳定获取）
+	if fetch_github_url "$manifest_url" "$tmp_json" 25; then
+		tag="$(jsonfilter -i "$tmp_json" -e '@.tag_name' 2>/dev/null || true)"
+		if [ -n "$tag" ]; then
+			via="$LAST_VIA"
+			published="$(jsonfilter -i "$tmp_json" -e '@.published_at' 2>/dev/null || true)"
+			sha_url="$(jsonfilter -i "$tmp_json" -e '@.sha256sums_url' 2>/dev/null || true)"
+			asset_name="$(jsonfilter -i "$tmp_json" -e "@.assets['${profile}'].name" 2>/dev/null || true)"
+			asset_url="$(jsonfilter -i "$tmp_json" -e "@.assets['${profile}'].url" 2>/dev/null || true)"
+			asset_size="$(jsonfilter -i "$tmp_json" -e "@.assets['${profile}'].size" 2>/dev/null || echo '0')"
+			asset_sha="$(jsonfilter -i "$tmp_json" -e "@.assets['${profile}'].sha256" 2>/dev/null || true)"
+		fi
 	fi
 
-	local tag published notes asset_name asset_url asset_size sha_url
-	tag="$(jsonfilter -i "$tmp_json" -e '@.tag_name' 2>/dev/null || true)"
-	published="$(jsonfilter -i "$tmp_json" -e '@.published_at' 2>/dev/null || true)"
-	notes="$(jsonfilter -i "$tmp_json" -e '@.body' 2>/dev/null | head -c 800 || true)"
-
+	# 兜底：若旧版 Release 不含 ota-manifest.json，则回退至 GitHub Releases API
 	if [ -z "$tag" ]; then
 		rm -f "$tmp_json"
-		printf '{"ok":false,"error":"未找到有效的 GitHub Release 发布记录"}\n'
+		if curl_fetch "$api_url" "$tmp_json" 25 "Accept: application/vnd.github+json"; then
+			tag="$(jsonfilter -i "$tmp_json" -e '@.tag_name' 2>/dev/null || true)"
+			published="$(jsonfilter -i "$tmp_json" -e '@.published_at' 2>/dev/null || true)"
+			notes="$(jsonfilter -i "$tmp_json" -e '@.body' 2>/dev/null | head -c 600 || true)"
+			if [ -n "$PROXY" ]; then
+				via="API 经代理 (${PROXY})"
+			else
+				via="直连 GitHub API"
+			fi
+
+			local idx=0 name url size
+			while true; do
+				name="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].name" 2>/dev/null || true)"
+				[ -z "$name" ] && break
+				url="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].browser_download_url" 2>/dev/null || true)"
+				size="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].size" 2>/dev/null || echo '0')"
+				case "$name" in
+					*"-${profile}-squashfs-sysupgrade.itb")
+						asset_name="$name"
+						asset_url="$url"
+						asset_size="$size"
+						;;
+					"sha256sums")
+						sha_url="$url"
+						;;
+				esac
+				idx=$((idx + 1))
+			done
+		fi
+	fi
+	rm -f "$tmp_json"
+
+	if [ -z "$tag" ]; then
+		printf '{"ok":false,"error":"无法获取最新 Release（已尝试配置的 GitHub 镜像/代理与直连），请检查网络或更换加速镜像"}\n'
 		return 1
 	fi
-
-	asset_name=""
-	asset_url=""
-	asset_size="0"
-	sha_url=""
-
-	local idx=0 name url size
-	while true; do
-		name="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].name" 2>/dev/null || true)"
-		[ -z "$name" ] && break
-		url="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].browser_download_url" 2>/dev/null || true)"
-		size="$(jsonfilter -i "$tmp_json" -e "@.assets[$idx].size" 2>/dev/null || echo '0')"
-		case "$name" in
-			*"-${profile}-squashfs-sysupgrade.itb")
-				asset_name="$name"
-				asset_url="$url"
-				asset_size="$size"
-				;;
-			"sha256sums")
-				sha_url="$url"
-				;;
-		esac
-		idx=$((idx + 1))
-	done
-	rm -f "$tmp_json"
 
 	local has_update="false"
 	if [ -n "$asset_url" ] && [ "$tag" != "$cur_ver" ]; then
@@ -160,7 +250,9 @@ cmd_check() {
   "asset_name": "$(json_escape "$asset_name")",
   "asset_url": "$(json_escape "$asset_url")",
   "asset_size": ${asset_size:-0},
+  "asset_sha256": "$(json_escape "$asset_sha")",
   "sha256sums_url": "$(json_escape "$sha_url")",
+  "via": "$(json_escape "$via")",
   "has_update": ${has_update},
   "checked_at": "$(json_escape "$checked_at")",
   "notes": "$(json_escape "$notes")"
@@ -180,18 +272,19 @@ cmd_upgrade() {
 	fi
 	trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
 
-	write_progress "checking" "正在从 GitHub Releases 检查最新版本..."
+	write_progress "checking" "正在通过 GitHub 镜像/代理检查最新版本..."
 	if ! cmd_check >/dev/null 2>&1; then
-		write_progress "error" "检查 GitHub Releases 失败，请检查网络连接"
+		write_progress "error" "检查 GitHub Releases 失败，请检查网络或更换加速镜像"
 		return 1
 	fi
 
-	local latest cur_ver asset_name asset_url asset_size sha_url has_update
+	local latest cur_ver asset_name asset_url asset_size asset_sha sha_url has_update
 	latest="$(jsonfilter -i "$STATUS_FILE" -e '@.latest_version' 2>/dev/null || true)"
 	cur_ver="$(jsonfilter -i "$STATUS_FILE" -e '@.current_version' 2>/dev/null || true)"
 	asset_name="$(jsonfilter -i "$STATUS_FILE" -e '@.asset_name' 2>/dev/null || true)"
 	asset_url="$(jsonfilter -i "$STATUS_FILE" -e '@.asset_url' 2>/dev/null || true)"
 	asset_size="$(jsonfilter -i "$STATUS_FILE" -e '@.asset_size' 2>/dev/null || echo '0')"
+	asset_sha="$(jsonfilter -i "$STATUS_FILE" -e '@.asset_sha256' 2>/dev/null || true)"
 	sha_url="$(jsonfilter -i "$STATUS_FILE" -e '@.sha256sums_url' 2>/dev/null || true)"
 	has_update="$(jsonfilter -i "$STATUS_FILE" -e '@.has_update' 2>/dev/null || echo 'false')"
 
@@ -205,11 +298,6 @@ cmd_upgrade() {
 		return 0
 	fi
 
-	if [ -z "$sha_url" ]; then
-		write_progress "error" "最新 Release 缺少 sha256sums 校验文件，为保障安全已中止升级"
-		return 1
-	fi
-
 	# 检查 /tmp 剩余内存空间（需大于固件体积 + 16 MiB 安全余量）
 	local free_kb need_kb
 	free_kb="$(df -k /tmp | awk 'NR==2 {print $4}')"
@@ -221,33 +309,35 @@ cmd_upgrade() {
 
 	rm -f "$IMG_FILE" "$SUM_FILE"
 
-	local dl_sha_url dl_img_url
-	dl_sha_url="$(apply_mirror "$sha_url")"
-	dl_img_url="$(apply_mirror "$asset_url")"
-
-	write_progress "downloading" "正在下载校验文件 sha256sums..."
-	if ! curl -fsSL --connect-timeout 15 --max-time 60 "$dl_sha_url" -o "$SUM_FILE" 2>/dev/null; then
+	# 获取期望的 SHA256（优先拉取 sha256sums 交叉核验；若 manifest 已内置 sha256 则必须二者一致）
+	local expected_sha=""
+	if [ -n "$sha_url" ]; then
+		write_progress "downloading" "正在下载校验文件 sha256sums..."
+		if fetch_github_url "$sha_url" "$SUM_FILE" 60; then
+			expected_sha="$(awk -v f="$asset_name" '$2 == "*"f || $2 == f {print $1; exit}' "$SUM_FILE")"
+		fi
+	fi
+	if [ -n "$asset_sha" ] && [ -n "$expected_sha" ] && [ "$asset_sha" != "$expected_sha" ]; then
 		rm -f "$SUM_FILE"
-		write_progress "error" "下载 sha256sums 失败，请检查网络或配置下载加速镜像"
+		write_progress "error" "ota-manifest.json 与 sha256sums 哈希不一致，已中止升级"
 		return 1
 	fi
+	[ -z "$expected_sha" ] && expected_sha="$asset_sha"
 
-	local expected_sha
-	expected_sha="$(awk -v f="$asset_name" '$2 == "*"f || $2 == f {print $1; exit}' "$SUM_FILE")"
 	if [ -z "$expected_sha" ] || [ "${#expected_sha}" -ne 64 ]; then
 		rm -f "$SUM_FILE"
-		write_progress "error" "sha256sums 中未找到 ${asset_name} 的有效校验值，已中止升级"
+		write_progress "error" "未获取到 ${asset_name} 的有效 SHA256 校验值，为保障安全已中止升级"
 		return 1
 	fi
 
-	write_progress "downloading" "正在下载固件 ${asset_name}（$((asset_size / 1048576)) MiB）..."
-	if ! curl -fsSL --connect-timeout 15 --max-time 600 "$dl_img_url" -o "$IMG_FILE" 2>/dev/null; then
+	write_progress "downloading" "正在通过代理/镜像下载 ${asset_name}（$((asset_size / 1048576)) MiB）..."
+	if ! fetch_github_url "$asset_url" "$IMG_FILE" 600; then
 		rm -f "$IMG_FILE" "$SUM_FILE"
-		write_progress "error" "固件下载失败，请检查网络稳定性或配置镜像加速"
+		write_progress "error" "固件下载失败（所有配置镜像与直连均失败），请检查网络或更换加速镜像"
 		return 1
 	fi
 
-	write_progress "verifying" "正在执行 SHA256 完整性校验..."
+	write_progress "verifying" "已通过 ${LAST_VIA} 下载完成，正在执行 SHA256 完整性校验..."
 	local actual_sha
 	actual_sha="$(sha256sum "$IMG_FILE" | awk '{print $1}')"
 	if [ "$actual_sha" != "$expected_sha" ]; then
@@ -256,17 +346,16 @@ cmd_upgrade() {
 		return 1
 	fi
 
-	write_progress "verifying" "正在执行 sysupgrade 机型兼容性预检..."
+	write_progress "verifying" "SHA256 校验通过，正在执行 sysupgrade 机型兼容性预检..."
 	if ! sysupgrade -T "$IMG_FILE" >/dev/null 2>&1; then
 		rm -f "$IMG_FILE" "$SUM_FILE"
 		write_progress "error" "sysupgrade -T 机型校验未通过，固件与本机不兼容，已自动删除"
 		return 1
 	fi
 
-	write_progress "flashing" "校验全部通过！即将刷入 ${latest} 并自动重启（约需 2~3 分钟，请勿断电）..."
-	logger -t rtl9617c-ota "Verified ${asset_name} (sha256=${actual_sha}), starting sysupgrade (keep_config=${KEEP_CONFIG})"
+	write_progress "flashing" "双重校验全部通过！即将刷入 ${latest} 并自动重启（约需 2~3 分钟，请勿断电）..."
+	logger -t rtl9617c-ota "Verified ${asset_name} via ${LAST_VIA} (sha256=${actual_sha}), starting sysupgrade (keep_config=${KEEP_CONFIG})"
 
-	# 延迟 2 秒后执行 sysupgrade，确保 LuCI 前端收到 flashing 状态回执
 	if [ "$KEEP_CONFIG" = "0" ]; then
 		(sleep 2; sysupgrade -n "$IMG_FILE") </dev/null >/dev/null 2>&1 &
 	else
@@ -281,11 +370,9 @@ cmd_cron() {
 	mkdir -p /etc/crontabs
 	[ -f "$cron_file" ] || touch "$cron_file"
 
-	# 先清理旧的 rtl9617c-ota 条目
 	grep -v '# rtl9617c-ota$' "$cron_file" > "${cron_file}.tmp" 2>/dev/null || true
 
 	if [ "$AUTO_CHECK" = "1" ] || [ "$AUTO_UPGRADE" = "1" ]; then
-		# 仅允许安全 5 字段 cron 表达式（数字、*、/、-、, 与空格）
 		if printf '%s' "$CHECK_CRON" | grep -Eq '^[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+$'; then
 			printf '%s /usr/sbin/rtl9617c-ota auto >/dev/null 2>&1 # rtl9617c-ota\n' "$CHECK_CRON" >> "${cron_file}.tmp"
 		else
