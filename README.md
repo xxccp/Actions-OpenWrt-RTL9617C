@@ -1,103 +1,149 @@
-# Actions-OpenWrt-RTL9617C（定制低内存高集成版）
+# Actions-OpenWrt-RTL9617C
 
-基于 [`dhxdltx/Actions-OpenWrt-RTL9617C`](https://github.com/dhxdltx/Actions-OpenWrt-RTL9617C) 编译架构深度定制，使用 GitHub Actions 为 **Realtek RTL9617C (Taurus)** 10G-PON 光猫构建原生 Linux 6.18 OpenWrt 固件。
+[![RTL9617C OpenWrt Builder](https://github.com/xxccp/Actions-OpenWrt-RTL9617C/actions/workflows/openwrt-builder.yml/badge.svg)](https://github.com/xxccp/Actions-OpenWrt-RTL9617C/actions/workflows/openwrt-builder.yml)
+[![Toolchain Builder](https://github.com/xxccp/Actions-OpenWrt-RTL9617C/actions/workflows/toolchain-builder.yml/badge.svg)](https://github.com/xxccp/Actions-OpenWrt-RTL9617C/actions/workflows/toolchain-builder.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-上游源码默认指向 [`lyq1996/rtl9617c-openwrt`](https://github.com/lyq1996/rtl9617c-openwrt)（`refactor` 分支），同时完全兼容切换至 [`crysister/rtl9617c-immortalwrt`](https://github.com/crysister/rtl9617c-immortalwrt)（`master` 分支）。
+使用 GitHub Actions 为 **Realtek RTL9617C（Taurus）10G-PON 光猫** 自动化构建原生 Linux 6.18 OpenWrt 固件（全套 RTL9617C 硬件卸载栈 + 精选网络应用 + 极致运行内存优化）。
 
----
-
-## 核心特性
-
-1. **全套 RTL9617C 原生硬件栈与插件（无遗漏）**
-   - **10G-PON 核心与面板**：`rtl9617c-pon-control` + `luci-app-rtl9617c-pon`（光功率 DDMI、LOID/SN、CPU 调频）
-   - **双核 800MHz PE 协处理器**：`rtl9617c-pe-offload` + `luci-app-rtl9617c-pe`（含 Wi-Fi 机型按 `PER_DEVICE_ROOTFS=y` 自动并入 `rtw89` + `WFO`）
-   - **硬件流控与首包 DPI (v2)**：`luci-app-rtl9617c-qos-v2`（互斥禁用旧版 v1 `luci-app-rtl9617c-qos`）
-   - **IPTV v2 融合套件**：`luci-app-rtl9617c-iptv-v2`（PE 0-CPU 多播 + `rtl9617c-iptv-msd` / `omcproxy` / `rtp2httpd` / `msd_lite` / `udpxy`，后端按需启动）
-   - **多拨 / 多 WAN 硬件分流**：`luci-app-rtl9617c-multiwan` + `rtl9617c-mwan-tcn`（纯 `nftables` / `fw4`）
-   - **FTTR 控制中心**：`openwrt-fttr`（TYFZA1 后端）+ `luci-app-fttr` + `kmod-tyfza1-cane-fpga`
-   - **原生 FXS 电话口与语音网关**：`kmod-rtl9617c-fxs` + `rtl9617c-fxs-tools` + `luci-app-rtl9617c-fxs` + `rtl9617c-fxs-h248` + `rtl9617c-fxs-sip`
-   - **RTL9617C Toys 全家桶（零补丁）**：`luci-app-rtl9617c-status-temp`（SoC 温度）、`luci-app-rtl9617c-client-stats`（客户端统计）、`luci-app-rtl9617c-pon-bridge`（一键桥接；注：与 `multiwan` 构建零冲突，但运行时请勿同时启用）
-2. **定制精简应用组合**
-   - **Vantage 现代主题与仪表盘**：`luci-theme-vantage` + `luci-app-vantage` + `luci-app-vantage-tailscale`（首次开机自动设为默认主题）
-   - **ttyd 网页终端**：`ttyd` + `luci-app-ttyd`（纯 C 轻量化）
-   - **OxiDNS**：`luci-app-oxidns`（来自 [`svenshi/luci-app-oxidns`](https://github.com/svenshi/luci-app-oxidns)，刷机后在 **服务 → OxiDNS → Core** 自动拉取并校验 Rust musl 内核）
-   - **Cloudflare 零信任安全服务**：`cloudflared` + `luci-app-cloudflared`
-   - **Tailscale**：`tailscale` + `luci-app-tailscale-community`（单二进制含 CLI，联动 Vantage 仪表盘卡片）
-   - **DDNS (Cloudflare v4)**：`ddns-scripts` + `ddns-scripts-cloudflare`（提供 `cloudflare.com-v4`）+ `luci-app-ddns`
-   - **WireGuard 原生服务**：`kmod-wireguard` + `wireguard-tools` + `luci-proto-wireguard`（内核态零用户空间常驻内存）
-3. **五层总体运行内存最大化控制策略**
-   - **剔除全部无关重型插件与旧版运行时**：彻底禁装 `homeproxy/sing-box`、`zerotier`、`frpc`、`gecoosac`、`filebrowser`、`docker`、`argon`、`dnsmasq-full`、`iptables-nft`/`ipset` 以及旧版 Lua LuCI（`luci-compat` / `luci-lua-runtime` / `ucode-mod-lua`），全部组件 100% 走现代 `ucode` + `nftables`；并通过 `.github/required-packages.txt` 的 `!` 规则做硬校验防回归。
-   - **Go 守护进程堆上限控制**：`diy-part2.sh` 在编译阶段向 `tailscale.init` 注入 `GOGC=20 GOMEMLIMIT=32MiB`，向 `cloudflared.init` 注入 `GOGC=20 GOMEMLIMIT=28MiB`，大幅压低 Go 进程 RSS 驻留与峰值。
-   - **ZRAM 压缩内存缓冲**：内置 `zram-swap` + `kmod-zram`，首次开机按总物理内存的 30%（64~192 MiB）自动配置，并优先选用 `zstd` 压缩算法，防止并发高负载下触发 OOM。
-   - **内核 VM 与连接跟踪精细调优**：通过 [`files/etc/sysctl.d/99-rtl9617c-memopt.conf`](files/etc/sysctl.d/99-rtl9617c-memopt.conf) 设置 `vm.swappiness=20`、`vm.vfs_cache_pressure=150`、`vm.min_free_kbytes=8192`、`nf_conntrack_max=16384` 及缩短空闲连接回收超时，兼顾硬件流表卸载与内存收敛。
-   - **硬件感知与按需启停**：[`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt) 限制 `uhttpd` 并发（`max_requests=3`、`max_connections=32`）、收敛 `dnsmasq` 缓存与日志环形缓冲（32 KiB），并在非 TYFZA1 机型自动禁用 `openwrt-fttr` 守护进程、默认关闭未配置的 IPTV 代理（`rtp2httpd`/`msd_lite`/`udpxy`），确保空闲内存最大化。
+本仓库学习并基于 [`dhxdltx/Actions-OpenWrt-RTL9617C`](https://github.com/dhxdltx/Actions-OpenWrt-RTL9617C) 的编译框架深度定制，默认拉取 [`lyq1996/rtl9617c-openwrt`](https://github.com/lyq1996/rtl9617c-openwrt)（`refactor` 分支），并兼容切换至 [`crysister/rtl9617c-immortalwrt`](https://github.com/crysister/rtl9617c-immortalwrt)（`master` 分支）或自定义仓库。
 
 ---
 
-## 快速使用（GitHub Actions）
+## 工作流概览
 
-### 1. 推送至你的 GitHub 仓库
+| Workflow | 用途 | 使用场景 |
+|---|---|---|
+| **[Toolchain Builder](.github/workflows/toolchain-builder.yml)** | 单独编译 `tools/` 与交叉工具链并写入 `toolchain-v3-<指纹>` 缓存 | 首次初始化、上游升级 GCC / `toolchain/` 或缓存失效时 |
+| **[RTL9617C OpenWrt Builder](.github/workflows/openwrt-builder.yml)** | 复用工具链与 `dl` 缓存编译单机型/全机型固件并发布至 Release | 日常出包与版本迭代 |
+| **[Update Checker](.github/workflows/update-checker.yml)** | 每 6 小时巡检 `lyq1996/rtl9617c-openwrt@refactor` 新提交（仅提醒，不自动触发构建） | 跟踪上游内核与驱动更新 |
 
-```bash
-git init -b main
-git add .
-git commit -m "feat: init customized RTL9617C OpenWrt build system"
-git remote add origin https://github.com/<你的用户名>/Actions-OpenWrt-RTL9617C.git
-git push -u origin main
-```
-
-### 2. （推荐）先单独构建工具链缓存
-
-1. 打开仓库 **Actions** → **Toolchain Builder** → **Run workflow**
-2. 保持 `source=lyq1996/rtl9617c-openwrt`、`branch=auto`、`soc=rtl9617c`
-3. 耗时约 20~40 分钟，生成的 `toolchain-v3-<指纹>` 缓存可被后续所有机型构建持续复用
-
-### 3. 编译固件
-
-1. 打开仓库 **Actions** → **RTL9617C OpenWrt Builder** → **Run workflow**
-2. 在 **profile** 下拉选择你的机型（或选 `all` 编译全部 10 款支持机型）：
-   - `youhua_pt1500_h10_2p5g`（友华 PT1500-H10 2.5G，含 FXS）
-   - `youhua_pt1500_h01_2p5g`（友华 PT1500-H01 2.5G）
-   - `youhua_pt1570_h10_cu_2p5g`（友华 PT1570-H10-CU 2.5G，Wi-Fi 6 WFO + FXS）
-   - `youhua_pt1570_h10_ct_2p5g`（友华 PT1570-H10-CT 2.5G，Wi-Fi 6 WFO + FXS）
-   - `tianyi_tyfza1_2p5g`（天邑 TYFZA1 2.5G，Wi-Fi 6 WFO + FXS + FTTR）
-   - `tianyi_tyfza1_4ge`（天邑 TYFZA1 4GE FPGA）
-   - `tianyi_tyfza1_2p5g_asic`（天邑 TYFZA1 2.5G ASIC）
-   - `tianyi_tyfza1_4ge_asic`（天邑 TYFZA1 4GE ASIC）
-   - `tianyi_tyfca1_2p5g`（天邑 TYFCA1 2.5G GPON ONT）
-   - `youhua_pt1570_r10_4ge`（友华 PT1570-R10 4GE，Wi-Fi 6 WFO）
-3. 编译完成后在 **Releases** 或本轮 **Artifacts** 下载对应 `sysupgrade.itb` / `recovery.itb`
+> 两个构建工作流共用 [`.github/scripts/toolchain-fingerprint.sh`](.github/scripts/toolchain-fingerprint.sh) 计算工具链指纹，命中缓存后可直接跳过 20~40 分钟的 tools 与工具链编译阶段。所有 GitHub Actions 均已升级至原生 **Node.js 24** 版本。
 
 ---
 
-## 刷机后关键插件配置提示
+## 支持机型表（共 10 款）
 
-- **OxiDNS**：进入 LuCI **服务 → OxiDNS → Core**，点击一键下载对应 `aarch64-unknown-linux-musl` 核心并自动校验 SHA256；建议启用 OxiDNS 接管主解析时，将 `dnsmasq` 的 `cachesize` 设为 `0` 以消除双缓存内存开销。
-- **Cloudflare 零信任隧道 (`cloudflared`)**：进入 **服务 → Cloudflare 零信任隧道** 填入 Tunnel Token。如需进一步极致省内存，可在高级参数或环境变量中使用 `--protocol http2` 或 `--ha-connections 1`（可将常驻内存压至 15~22 MB 级别）。
-- **DDNS (`cloudflare.com-v4`)**：进入 **服务 → 动态 DNS**，服务提供商选择 `cloudflare.com-v4`，域名格式为 `sub@example.com`（根域名为 `@example.com`），用户名为 `Bearer`，密码填写具有 DNS Edit 权限的 Cloudflare API Token。
-- **Tailscale & WireGuard**：Tailscale 在 **服务 → Tailscale** 启动认证后，Vantage 首页仪表盘会自动展示节点与链路状态；WireGuard 在 **网络 → 接口 → 添加新接口** 选择 `WireGuard VPN` 即可配置，纯内核运行几乎不占用户态内存。
-- **极简内存进阶开关**：若设备物理内存仅为 256 MB 且不需要硬件首包 DPI，可将 `configs/rtl9617c.config` 中的 `CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2_WITH_DPI` 注释掉，以纯硬件队列模式进一步释放内核内存。
+构建统一启用 `TARGET_MULTI_PROFILE=y` + `TARGET_PER_DEVICE_ROOTFS=y`，由上游 `target/linux/rtl9617c/image/Makefile` 按单机型自动合入专属硬件包（如 Wi-Fi 6 `rtw89` + `WFO` 仅进入带无线机型，不污染纯有线机型的内存与闪存）：
+
+| `profile` | 设备型号 | 硬件与专属能力 |
+|---|---|---|
+| `youhua_pt1500_h10_2p5g` | 友华 Youhua PT1500-H10 (2.5G) | 10G PON + 2.5G 网口 + 原生 ARM64 FXS 电话口 |
+| `youhua_pt1500_h01_2p5g` | 友华 Youhua PT1500-H01 (2.5G) | 10G PON + 2.5G 网口（无电话口精简版） |
+| `youhua_pt1570_h10_cu_2p5g` | 友华 Youhua PT1570-H10-CU (2.5G) | 10G PON + 2.5G + Wi-Fi 6 WFO 硬件加速 + FXS |
+| `youhua_pt1570_h10_ct_2p5g` | 友华 Youhua PT1570-H10-CT (2.5G) | 10G PON + 2.5G + Wi-Fi 6 WFO 硬件加速 + FXS |
+| `youhua_pt1570_r10_4ge` | 友华 Youhua PT1570-R10 (4GE) | 10G PON + 4GE + Wi-Fi 6 WFO 硬件加速 |
+| `tianyi_tyfza1_2p5g` | 天邑 Tianyi TYFZA1 (2.5G FPGA) | 10G PON + 2.5G + Wi-Fi 6 WFO + FXS + FTTR |
+| `tianyi_tyfza1_4ge` | 天邑 Tianyi TYFZA1 (4GE FPGA) | 10G PON + 4GE + Wi-Fi 6 WFO + FXS + FTTR |
+| `tianyi_tyfza1_2p5g_asic` | 天邑 Tianyi TYFZA1 (2.5G ASIC) | 10G PON + 2.5G ASIC / UMM1001M + Wi-Fi 6 WFO + FXS |
+| `tianyi_tyfza1_4ge_asic` | 天邑 Tianyi TYFZA1 (4GE ASIC) | 10G PON + 4GE ASIC / UMM1001M + Wi-Fi 6 WFO + FXS |
+| `tianyi_tyfca1_2p5g` | 天邑 Tianyi TYFCA1 (2.5G) | RTL9607DM GPON ONT + 2.5G + Wi-Fi 6 |
+| `all` | 全部 10 款机型 | 一次编译全部支持机型 |
+
+---
+
+## 内置插件与功能清单
+
+### 1. RTL9617C 全套原生插件与硬件加速栈
+
+| 模块 | 核心包与 LuCI 界面 | 说明 |
+|---|---|---|
+| **10G-PON 核心** | `rtl9617c-pon-control`、`luci-app-rtl9617c-pon` | C11 + Rust OMCI/OAM 协议栈、BOSA DDMI 光功率遥测、LOID/SN/MAC 认证、CPU OPP 调频 |
+| **双核 PE 协处理器** | `rtl9617c-pe-offload`、`luci-app-rtl9617c-pe` | 双核 800MHz Taroko PE0/PE1 硬件卸载、Wi-Fi WFO 与闲时自动关钟省电 |
+| **硬件流控与 DPI v2** | `luci-app-rtl9617c-qos-v2`（含 `WITH_DPI`） | TLS/QUIC SNI 首包识别、8-VoQ 硬件队列、POL2 限速（与旧版 `qos` v1 互斥已禁用 v1） |
+| **IPTV v2 融合套件** | `luci-app-rtl9617c-iptv-v2`、`rtl9617c-iptv-m2u-joiner`、`rtl9617c-iptv-msd` | PE 0-CPU 多播直发 + FCC/RTSP 转单播；已内置 `omcproxy` / `rtp2httpd` / `msd_lite` / `udpxy` 后端并默认关闭自启按需接管 |
+| **多拨 / 多 WAN** | `rtl9617c-mwan-tcn`、`luci-app-rtl9617c-multiwan` | 同 VLAN macvlan 多拨、策略分流与纯 `fw4/nftables` 负载均衡 |
+| **FTTR 控制中心** | `openwrt-fttr`、`luci-app-fttr`、`kmod-tyfza1-cane-fpga` | Pure-Rust FTTR 后端（TYFZA1）+ 实时光拓扑面板；自动适配 OpenWrt 核心 `include/rust-package.mk` |
+| **FXS 原生语音** | `kmod-rtl9617c-fxs`、`rtl9617c-fxs-tools`、`luci-app-rtl9617c-fxs`、`rtl9617c-fxs-h248`、`rtl9617c-fxs-sip` | 支持 H.248/MEGACO 与轻量 SIP 语音网关（UCI 默认关闭，未配置零常驻内存） |
+| **RTL9617C Toys** | `luci-app-rtl9617c-status-temp`、`luci-app-rtl9617c-client-stats`、`luci-app-rtl9617c-pon-bridge` | 零补丁总览温度、客户端统计与一键光猫桥接（注：`pon-bridge` 与 `multiwan` 构建零冲突，但**运行时请勿同时启用**） |
+
+### 2. 精选定制应用与主题
+
+| 应用 | 包含软件包（均含简体中文包） | 特点 |
+|---|---|---|
+| **Vantage 主题与仪表盘** | `luci-theme-vantage`、`luci-app-vantage`、`luci-app-vantage-tailscale` | 全新自研现代化界面与实时网络看板，首启自动锁定为默认主题 |
+| **ttyd 网页终端** | `ttyd`、`luci-app-ttyd` | 纯 C 编写，空闲内存仅约 1.5~2.5 MB |
+| **OxiDNS** | `luci-app-oxidns` | 高性能 Rust DNS 策略编排管理界面；内核按需在 LuCI 拉取校验，节省闪存 |
+| **Cloudflare 零信任** | `cloudflared`、`luci-app-cloudflared` | Cloudflare Zero Trust Tunnel 隧道，已注入 Go 运行内存上限 |
+| **Tailscale** | `tailscale`、`luci-app-tailscale-community` | 单二进制含 CLI，联动 Vantage 首页卡片，已注入 Go 运行内存上限 |
+| **DDNS (Cloudflare v4)** | `ddns-scripts`、`ddns-scripts-cloudflare`、`luci-app-ddns`、`curl` | 原生提供 `cloudflare.com-v4` 动态域名解析 |
+| **WireGuard 服务** | `kmod-wireguard`、`wireguard-tools`、`luci-proto-wireguard` | Linux 内核态原生 VPN，用户空间零常驻内存 |
+
+---
+
+## 五层总体运行内存最大化控制策略
+
+针对光猫有限的物理内存（256 MB / 512 MB），本编译系统从编译期到运行期做了五层内存收敛，且在 [`.github/required-packages.txt`](.github/required-packages.txt) 中对 76 项必选包与 25 项禁装包做硬校验防回归：
+
+| 层级 | 具体措施 | 实现位置 |
+|---|---|---|
+| **1. 纯现代零膨胀栈** | 彻底移除 `sing-box`/`homeproxy`、`zerotier`、`frpc`、`gecoosac`、`filebrowser`、`docker`、`argon`、`dnsmasq-full`、`iptables-nft`/`ipset` 以及旧版 Lua LuCI（`luci-compat` / `luci-lua-runtime` / `ucode-mod-lua`），全部组件 100% 运行在现代 `ucode` + `nftables` | [`configs/rtl9617c.config`](configs/rtl9617c.config)、[`.github/required-packages.txt`](.github/required-packages.txt) |
+| **2. Go 运行时堆硬控** | 构建阶段向 `tailscale.init` 注入 `GOGC=20 GOMEMLIMIT=32MiB`，向 `cloudflared.init` 注入 `GOGC=20 GOMEMLIMIT=28MiB`，显著压低两个 Go 守护进程的 RSS 常驻与 GC 峰值 | [`diy-part2.sh`](diy-part2.sh) |
+| **3. 动态 ZRAM 压缩缓冲** | 内置 `zram-swap` + `kmod-zram`，首次开机自动按物理内存 30%（64~192 MiB）配置并优先启用 `zstd` 压缩，在多服务并发时提供 2.5~3x 压缩缓冲防止 OOM | [`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt) |
+| **4. 内核 VM 与连接跟踪调优** | 设置 `vm.swappiness=20`、`vm.vfs_cache_pressure=150`、`vm.min_free_kbytes=8192`、`nf_conntrack_max=16384` 及缩短空闲连接回收时间，依托 RTL9617C 硬件流表卸载避免 slab 膨胀 | [`files/etc/sysctl.d/99-rtl9617c-memopt.conf`](files/etc/sysctl.d/99-rtl9617c-memopt.conf) |
+| **5. 硬件感知与按需启停** | 限制 `uhttpd` 并发（`max_requests=3`、`max_connections=32`）、收敛 `dnsmasq` 缓存与 32 KiB 环形日志；非 TYFZA1 机型自动禁用 `openwrt-fttr`，未配置的 IPTV 代理后端默认关闭自启 | [`files/etc/uci-defaults/95-memory-opt`](files/etc/uci-defaults/95-memory-opt) |
+
+> **256 MB 内存机型进阶省内存建议**：若无需硬件首包 DPI，可在 `configs/rtl9617c.config` 中注释 `CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2_WITH_DPI` 切换为纯硬件队列模式；`cloudflared` 可追加 `--protocol http2` 或 `--ha-connections 1` 将常驻内存进一步压至 15~22 MB 级别。
+
+---
+
+## 快速开始与刷机后配置提示
+
+### 触发构建
+1. 进入仓库 **Actions** → **Toolchain Builder** → **Run workflow**，预先生成工具链缓存（约 20~40 分钟，后续持续复用）。
+2. 进入 **Actions** → **RTL9617C OpenWrt Builder** → **Run workflow**，在 `profile` 下拉选择对应设备型号（或 `all`），完成后前往 **Releases** 下载 `sysupgrade.itb` / `recovery.itb`。
+
+### 刷机后常用配置
+- **OxiDNS**：前往 **服务 → OxiDNS → Core** 一键下载并自动校验 `aarch64-unknown-linux-musl` 核心二进制；若由 OxiDNS 接管主 DNS 解析，建议将 `dnsmasq` 的 `cachesize` 设为 `0` 避免双份缓存。
+- **Cloudflare 零信任 (`cloudflared`)**：前往 **服务 → Cloudflare 零信任隧道** 填入 Tunnel Token 并启用即可。
+- **DDNS (`cloudflare.com-v4`)**：前往 **服务 → 动态 DNS**，服务商选 `cloudflare.com-v4`，域名填 `sub@example.com`（根域名填 `@example.com`），用户名填 `Bearer`，密码填具备 DNS Edit 权限的 Cloudflare API Token。
+- **Tailscale / WireGuard**：Tailscale 在 **服务 → Tailscale** 完成认证后，Vantage 首页仪表盘自动显示节点状态；WireGuard 在 **网络 → 接口 → 添加新接口** 选择 `WireGuard VPN` 配置。
 
 ---
 
 ## 仓库目录结构
 
-| 路径 | 作用 |
+| 路径 | 说明 |
 |---|---|
-| `.github/workflows/openwrt-builder.yml` | 固件主构建工作流（10 机型 + 缓存 + 校验 + Release） |
-| `.github/workflows/toolchain-builder.yml` | 独立工具链构建与缓存工作流 |
+| `.github/workflows/openwrt-builder.yml` | 固件主构建工作流（10 机型 + 工具链/`dl` 缓存 + 关键包校验 + Release） |
+| `.github/workflows/toolchain-builder.yml` | 独立工具链预编译与缓存工作流 |
 | `.github/workflows/update-checker.yml` | 每 6 小时上游提交巡检提醒 |
-| `.github/actions/build-env/action.yml` | Ubuntu 24.04 + LLVM/Clang + Rust musl 宿主机环境 |
-| `.github/scripts/toolchain-fingerprint.sh` | 工具链缓存指纹共用算法 |
-| `.github/required-packages.txt` | `defconfig` 后必选包与禁装防膨胀硬校验清单 |
-| `configs/rtl9617c.config` / `.config` | 主固件配置（与根目录 `.config` 保持同步） |
-| `configs/release.config` | 硬件卸载与 ZRAM 基础叠加配置 |
+| `.github/actions/build-env/action.yml` | Ubuntu 24.04 + LLVM/Clang + Rust musl 编译环境准备 |
+| `.github/scripts/toolchain-fingerprint.sh` | 共用工具链缓存指纹算法 |
+| `.github/required-packages.txt` | `defconfig` 后必选包（76 项）与防膨胀禁装包（25 项）硬校验清单 |
+| `configs/rtl9617c.config` / `.config` | 主固件配置（与根目录 `.config` 同步） |
+| `configs/release.config` | 硬件卸载、BBR/CAKE 与 ZRAM 基础叠加配置 |
 | `diy-part1.sh` | 注册 `vantage` feed、拉取 `luci-app-oxidns`、修正上游包名 |
-| `diy-part2.sh` | 设置时区、注入 `tailscale`/`cloudflared` Go 内存上限 |
+| `diy-part2.sh` | 设置时区 `Asia/Shanghai`、向 `tailscale` / `cloudflared` 注入 `GOGC` / `GOMEMLIMIT` |
 | `files/etc/sysctl.d/99-rtl9617c-memopt.conf` | 内核 VM / ZRAM / conntrack / socket 内存调优 |
-| `files/etc/uci-defaults/95-memory-opt` | 首启 ZRAM、uHTTPd 并发与按需服务内存收敛 |
+| `files/etc/uci-defaults/95-memory-opt` | 首启 ZRAM、uHTTPd 并发限制与硬件感知按需启停 |
 | `files/etc/uci-defaults/99-vantage-default-theme` | 锁定 Vantage 为首次开机默认主题 |
 
-## License
+---
 
-[MIT](./LICENSE)
+## 引用源与致谢（Upstream & Credits）
+
+本项目的顺利构建离不开以下上游开源项目与社区开发者的贡献，谨致以诚挚感谢：
+
+| 项目 / 仓库 | 作用与来源说明 |
+|---|---|
+| [dhxdltx/Actions-OpenWrt-RTL9617C](https://github.com/dhxdltx/Actions-OpenWrt-RTL9617C) | 本仓库 CI 工作流架构、工具链指纹缓存、`PER_DEVICE_ROOTFS` 机型隔离与关键包校验方案的直接参考来源 |
+| [P3TERX/Actions-OpenWrt](https://github.com/P3TERX/Actions-OpenWrt) | GitHub Actions 自动化编译 OpenWrt 工作流模板源头 |
+| [lyq1996/rtl9617c-openwrt](https://github.com/lyq1996/rtl9617c-openwrt) | Realtek RTL9617C 原生 Linux 6.18 OpenWrt 主源码树（默认 `refactor` 分支） |
+| [crysister/rtl9617c-immortalwrt](https://github.com/crysister/rtl9617c-immortalwrt) | Realtek RTL9617C ImmortalWrt 兼容源码树（`master` 分支） |
+| [crysister/rtl9617c-packages](https://github.com/crysister/rtl9617c-packages) | RTL9617C 全栈硬件卸载与核心软件包聚合源（PON / PE / WFO / QoS-v2 / IPTV-v2 / Multi-WAN / FXS / FTTR） |
+| [crysister/rtl9617c-toys](https://github.com/crysister/rtl9617c-toys) | RTL9617C 零补丁 LuCI 组件源（`status-temp` / `client-stats` / `pon-bridge`） |
+| [LazuliKao/openwrt-fttr](https://github.com/LazuliKao/openwrt-fttr) | Pure-Rust FTTR 控制器与天邑 TYFZA1 Cane 2.5G FPGA 驱动 |
+| [crysister/luci-app-rtl9617c-fttr](https://github.com/crysister/luci-app-rtl9617c-fttr) | FTTR 视觉控制中心 LuCI 界面 |
+| [anothaDev/luci-theme-vantage](https://github.com/anothaDev/luci-theme-vantage) | Vantage 现代化 LuCI 主题、实时仪表盘与 Tailscale 看板组件 |
+| [svenshi/luci-app-oxidns](https://github.com/svenshi/luci-app-oxidns) & [svenshi/oxidns](https://github.com/svenshi/oxidns) | 高性能 Rust 可编程 DNS 编排引擎与 LuCI 管理插件 |
+| [openwrt/openwrt](https://github.com/openwrt/openwrt) / [openwrt/packages](https://github.com/openwrt/packages) / [openwrt/luci](https://github.com/openwrt/luci) | OpenWrt 官方核心系统及 `ttyd`、`cloudflared`、`tailscale`、`ddns-scripts-cloudflare`、`wireguard` 等官方软件源 |
+
+---
+
+## 声明与免责条款（Disclaimer）
+
+1. **开源与学习用途**：本仓库仅维护自动化编译工作流、配置文件与系统调优脚本，用于技术交流与个人设备折腾学习；所构建的固件均由 GitHub Actions 直接基于公开上游源码实时编译产出，不保证适用于任何生产或商业环境。
+2. **刷机风险提示**：刷写第三方固件存在一定风险（包括但不限于无法启动、光口无信号、无线/语音失效或变砖）。刷机前**请务必完整备份原厂分区**（特别是 Bootloader、`env`、`factory`/校准数据及运营商 LOID/SN/MAC/TR-069 配置），并仔细核对目标机型 `profile`。因操作不当、选错固件或意外断电造成的设备损坏及数据丢失，需由使用者自行承担责任。
+3. **网络合规与安全提示**：使用本固件及相关网络服务时，请严格遵守所在国家/地区的法律法规以及宽带运营商的入网协议。若通过 Cloudflare Zero Trust、Tailscale、WireGuard 或 DDNS 暴露内网服务，请务必配置强密码、密钥认证与最小权限访问策略，**切勿将 `ttyd` 终端或管理后台无鉴权暴露至公网**。
+4. **版权与开源许可**：本仓库原创脚本与配置文件基于 [MIT License](./LICENSE) 开源；所引用的 OpenWrt 主树、Linux 内核、硬件驱动及所有第三方插件的知识产权均归各自原作者与开源社区所有，并受其各自开源协议（GPL-2.0 / GPL-3.0 / Apache-2.0 / MIT / BSD 等）约束。
