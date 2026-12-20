@@ -106,6 +106,17 @@ jobs:
         ./scripts/feeds update -a
         if [ -f feeds/rtl9617c/.gitmodules ]; then
           (cd feeds/rtl9617c && git submodule update --init --recursive)
+          FTTR_MK="feeds/rtl9617c/openwrt-fttr/fttr/Makefile"
+          if [ -f include/rust-package.mk ] && [ -f "$FTTR_MK" ] && grep -q 'feeds/packages/lang/rust/rust-package.mk' "$FTTR_MK"; then
+            sed -i \
+              -e 's|^PKG_BUILD_DEPENDS:=rust/host$|# PKG_BUILD_DEPENDS handled by include/rust-package.mk|' \
+              -e 's|include \$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk|include $(INCLUDE_DIR)/rust-package.mk|' \
+              -e 's|DEPENDS:=\$(RUST_ARCH_DEPENDS)|DEPENDS:=$(RUST_PKG_DEPENDS)|' \
+              -e 's|\$(CARGO_PKG_VARS) cargo fetch|$(CARGO_PKG_VARS) $(CARGO) fetch|' \
+              "$FTTR_MK"
+            echo "✅ 已将 openwrt-fttr Makefile 适配至 OpenWrt 核心 include/rust-package.mk"
+          fi
+          rm -rf feeds/rtl9617c.tmp
           ./scripts/feeds update -i
         fi
         ./scripts/feeds install -a

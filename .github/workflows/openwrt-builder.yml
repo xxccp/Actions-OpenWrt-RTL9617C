@@ -171,6 +171,21 @@ jobs:
         # crysister/rtl9617c-packages 以 git submodule 聚合 12 个 RTL9617C 子仓库，必须递归拉齐并重建索引
         if [ -f feeds/rtl9617c/.gitmodules ]; then
           (cd feeds/rtl9617c && git submodule update --init --recursive)
+          # OpenWrt 2026-12 主线已默认启用核心 Rust 工具链（CONFIG_USE_RUST_TOOLCHAIN=y + include/rust-package.mk），
+          # 而旧版 feeds/packages/lang/rust/rust-values.mk 中的 RUST_ARCH_DEPENDS 带有 @!USE_RUST_TOOLCHAIN，
+          # 会导致 openwrt-fttr 及其依赖包 luci-app-fttr 在 Kconfig 中完全隐藏。
+          # 若源码树存在 include/rust-package.mk，则在重建索引前自动将 openwrt-fttr 迁移至核心 rust-package.mk。
+          FTTR_MK="feeds/rtl9617c/openwrt-fttr/fttr/Makefile"
+          if [ -f include/rust-package.mk ] && [ -f "$FTTR_MK" ] && grep -q 'feeds/packages/lang/rust/rust-package.mk' "$FTTR_MK"; then
+            sed -i \
+              -e 's|^PKG_BUILD_DEPENDS:=rust/host$|# PKG_BUILD_DEPENDS handled by include/rust-package.mk|' \
+              -e 's|include \$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk|include $(INCLUDE_DIR)/rust-package.mk|' \
+              -e 's|DEPENDS:=\$(RUST_ARCH_DEPENDS)|DEPENDS:=$(RUST_PKG_DEPENDS)|' \
+              -e 's|\$(CARGO_PKG_VARS) cargo fetch|$(CARGO_PKG_VARS) $(CARGO) fetch|' \
+              "$FTTR_MK"
+            echo "✅ 已将 openwrt-fttr Makefile 适配至 OpenWrt 核心 include/rust-package.mk"
+          fi
+          rm -rf feeds/rtl9617c.tmp
           ./scripts/feeds update -i
         fi
 
