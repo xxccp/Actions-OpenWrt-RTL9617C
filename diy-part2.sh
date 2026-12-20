@@ -67,6 +67,23 @@ inject_go_memlimit "feeds/packages/net/tailscale/files/tailscale.init" "20" "32M
 inject_go_memlimit "feeds/packages/net/cloudflared/files/cloudflared.init" "20" "28MiB" "cloudflared"
 
 # ---------------------------------------------------------
+# 2.5 修复 ttyd 1.7.7 在 libwebsockets 5.1.0 下启动 50ms 后立即退出的上游 Bug
+#     (OpenWrt packages issue #31418 / commit 44a872e35d51fd81ec82a93bff21411f7c95608c)
+#     lyq1996 锁定的 packages commit 含 libwebsockets 5.1.0，但早于 ttyd 修复合入时间。
+# ---------------------------------------------------------
+TTYD_PKG_DIR="feeds/packages/utils/ttyd"
+TTYD_PATCH_SRC="${GITHUB_WORKSPACE}/patches/ttyd/110-run-libuv-loop-directly.patch"
+if [ -d "$TTYD_PKG_DIR" ] && [ -f "$TTYD_PATCH_SRC" ]; then
+  if grep -rq 'uv_run(server->loop' "$TTYD_PKG_DIR/patches" 2>/dev/null; then
+    echo "ℹ️ ttyd 上游已包含 libwebsockets 5.1 修复补丁，跳过"
+  else
+    mkdir -p "$TTYD_PKG_DIR/patches"
+    cp -f "$TTYD_PATCH_SRC" "$TTYD_PKG_DIR/patches/110-run-libuv-loop-directly.patch"
+    echo "✅ 已合入 ttyd libwebsockets 5.1 修复补丁 (OpenWrt #31418)"
+  fi
+fi
+
+# ---------------------------------------------------------
 # 3. 校验 files/ 定制覆盖层权限与完整性
 # ---------------------------------------------------------
 if [ -d "files/etc/uci-defaults" ]; then
