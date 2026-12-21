@@ -17,14 +17,20 @@ echo "=========================================="
 
 # ---------------------------------------------------------
 # 1. 默认时区修改为 Asia/Shanghai (CST-8)
+#    注意：config_generate 使用 uci batch 语法 `set system.@system[-1].timezone='GMT0'`，
+#    而非 `option timezone`；替换后做硬校验确保真正生效。
 # ---------------------------------------------------------
 CFG="package/base-files/files/bin/config_generate"
 if [ -f "$CFG" ]; then
-  sed -i "s/option timezone.*/option timezone 'CST-8'/" "$CFG"
-  sed -i "s/option zonename.*/option zonename 'Asia\/Shanghai'/" "$CFG"
-  echo "✅ 默认时区已设为 CST-8 / Asia/Shanghai"
+  sed -i "s|set system\.@system\[-1\]\.timezone='[^']*'|set system.@system[-1].timezone='CST-8'|" "$CFG"
+  sed -i "s|set system\.@system\[-1\]\.zonename='[^']*'|set system.@system[-1].zonename='Asia/Shanghai'|" "$CFG"
+  if grep -q "timezone='CST-8'" "$CFG" && grep -q "zonename='Asia/Shanghai'" "$CFG"; then
+    echo "✅ 默认时区已修正为 CST-8 / Asia/Shanghai"
+  else
+    echo "::warning::$CFG 时区行格式可能变更，已由 95-memory-opt 兜底设置"
+  fi
 else
-  echo "::warning::未找到 $CFG，跳过时区修改"
+  echo "::warning::未找到 $CFG，跳过 config_generate 时区修改"
 fi
 
 # ---------------------------------------------------------

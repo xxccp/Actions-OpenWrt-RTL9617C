@@ -122,6 +122,8 @@ kmod-tcp-bbr
 kmod-sched-cake
 zram-swap
 kmod-zram
+zoneinfo-core
+zoneinfo-asia
 
 # ===============================================================
 # 4. 严格防内存膨胀 / 防冲突禁装项

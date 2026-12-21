@@ -22,9 +22,16 @@ if [ -r /sys/block/zram0/comp_algorithm ]; then
 	esac
 fi
 
-# 精简系统环形日志缓存为 32 KiB，减少 tmpfs 占用
+# 精简系统环形日志缓存为 32 KiB，减少 tmpfs 占用，并锁定默认时区为上海（Asia/Shanghai / CST-8）
 uci -q set system.@system[0].log_size='32'
+uci -q set system.@system[0].zonename='Asia/Shanghai'
+uci -q set system.@system[0].timezone='CST-8'
 uci -q commit system
+
+# 建立 /etc/localtime 软链指向上海时区，确保 OxiDNS (Rust) / Tailscale / Cloudflared (Go) 均原生识别东八区
+if [ -f /usr/share/zoneinfo/Asia/Shanghai ]; then
+	ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+fi
 
 # 2. 限制 uHTTPd 并发连接与保活时长，避免 LuCI 请求突增引起内存峰值
 if uci -q get uhttpd.main >/dev/null 2>&1; then
