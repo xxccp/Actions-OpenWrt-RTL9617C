@@ -275,6 +275,16 @@ jobs:
               "$FTTR_MK"
             echo "✅ 已将 openwrt-fttr Makefile 适配至 OpenWrt 核心 include/rust-package.mk"
           fi
+          # 兼容上游 target/linux/rtl9617c -> taurus 更名：LazuliKao/openwrt-fttr 仍只写了 TARGET_rtl9617c
+          if [ -f "$FTTR_MK" ] && grep -q 'TARGET_rtl9617c' "$FTTR_MK" && ! grep -q 'TARGET_taurus' "$FTTR_MK"; then
+            sed -i 's/\bTARGET_rtl9617c\b/(TARGET_taurus || TARGET_rtl9617c)/g' "$FTTR_MK"
+            echo "✅ 已为 openwrt-fttr 补充 TARGET_taurus 平台依赖兼容"
+          fi
+          FPGA_MK="feeds/rtl9617c/openwrt-fttr/tyfza1-cane-fpga/Makefile"
+          if [ -f "$FPGA_MK" ] && grep -q '@TARGET_rtl9617c' "$FPGA_MK" && ! grep -q 'TARGET_taurus' "$FPGA_MK"; then
+            sed -i 's/@TARGET_rtl9617c/@(TARGET_taurus||TARGET_rtl9617c)/g' "$FPGA_MK"
+            echo "✅ 已为 kmod-tyfza1-cane-fpga 补充 TARGET_taurus 平台依赖兼容"
+          fi
           rm -rf feeds/rtl9617c.tmp
           ./scripts/feeds update -i
         fi
@@ -338,17 +348,28 @@ jobs:
     - name: 强制目标平台与机型
       run: |
         cd openwrt
+        # 自动探测上游 target 名称：2026-12-26 起 lyq1996 与 crysister 均已从 rtl9617c 更名为 taurus
+        if [ -d target/linux/taurus ]; then
+          TARGET_BOARD="taurus"
+        elif [ -d target/linux/rtl9617c ]; then
+          TARGET_BOARD="rtl9617c"
+        else
+          echo "::error::上游源码中既不存在 target/linux/taurus 也不存在 target/linux/rtl9617c"
+          exit 1
+        fi
+        echo "ℹ️ 探测到上游目标平台: ${TARGET_BOARD}/generic"
+
         # 严格走 TARGET_MULTI_PROFILE=y + TARGET_PER_DEVICE_ROOTFS=y + TARGET_DEVICE_* 模式，
-        # 确保 target/linux/rtl9617c/image/Makefile 中按机型定义的 DEVICE_PACKAGES（如 Wi-Fi WFO/rtw89）自动并入
-        sed -i -E "/^CONFIG_TARGET_rtl9617c[=_]|^# CONFIG_TARGET_rtl9617c[ =_]/d" .config
+        # 确保 target/linux/${TARGET_BOARD}/image/Makefile 中按机型定义的 DEVICE_PACKAGES（如 Wi-Fi WFO/rtw89）自动并入
+        sed -i -E "/^CONFIG_TARGET_(taurus|rtl9617c)[=_]|^# CONFIG_TARGET_(taurus|rtl9617c)[ =_]/d" .config
         sed -i -E "/^CONFIG_TARGET_DEVICE_|^# CONFIG_TARGET_DEVICE_/d" .config
         sed -i -E "/^CONFIG_TARGET_ALL_PROFILES|^# CONFIG_TARGET_ALL_PROFILES/d" .config
         sed -i -E "/^CONFIG_TARGET_MULTI_PROFILE|^# CONFIG_TARGET_MULTI_PROFILE/d" .config
         sed -i -E "/^CONFIG_TARGET_PER_DEVICE_ROOTFS|^# CONFIG_TARGET_PER_DEVICE_ROOTFS/d" .config
 
         {
-          echo "CONFIG_TARGET_rtl9617c=y"
-          echo "CONFIG_TARGET_rtl9617c_generic=y"
+          echo "CONFIG_TARGET_${TARGET_BOARD}=y"
+          echo "CONFIG_TARGET_${TARGET_BOARD}_generic=y"
           if [ "${PROFILE}" = "all" ]; then
             echo "CONFIG_TARGET_ALL_PROFILES=y"
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
@@ -357,12 +378,12 @@ jobs:
             echo "CONFIG_TARGET_ALL_PROFILES=n"
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
-            echo "CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
-            echo "CONFIG_TARGET_DEVICE_PACKAGES_rtl9617c_generic_DEVICE_${PROFILE}=\"\""
+            echo "CONFIG_TARGET_DEVICE_${TARGET_BOARD}_generic_DEVICE_${PROFILE}=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_${TARGET_BOARD}_generic_DEVICE_${PROFILE}=\"\""
           fi
         } >> .config
 
-        for sym in "CONFIG_TARGET_rtl9617c" "CONFIG_TARGET_rtl9617c_generic"; do
+        for sym in "CONFIG_TARGET_${TARGET_BOARD}" "CONFIG_TARGET_${TARGET_BOARD}_generic"; do
           n=$(grep -cE "^${sym}=" .config || true)
           if [ "${n}" -ne 1 ]; then
             echo "::error::${sym} 在 .config 里出现 ${n} 次（应为 1 次）"
@@ -371,7 +392,7 @@ jobs:
           fi
         done
 
-        echo "✅ 已锁定 target: rtl9617c/generic  device: ${PROFILE}"
+        echo "✅ 已锁定 target: ${TARGET_BOARD}/generic  device: ${PROFILE}"
         DC_LOG="${RUNNER_TEMP}/defconfig.log"
         if ! make defconfig > "${DC_LOG}" 2>&1; then
           echo "::error::make defconfig 失败"
@@ -386,23 +407,27 @@ jobs:
           exit 1
         fi
 
+        # 无论单机型还是 all 模式，都必须硬校验目标平台真正生效（防止静默回退至其他平台）
+        grep -q "^CONFIG_TARGET_${TARGET_BOARD}=y" .config || { echo "::error::CONFIG_TARGET_${TARGET_BOARD}=y 未生效"; exit 1; }
+        grep -q "^CONFIG_TARGET_${TARGET_BOARD}_generic=y" .config || { echo "::error::CONFIG_TARGET_${TARGET_BOARD}_generic=y 未生效"; exit 1; }
+        grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 未生效"; exit 1; }
+        grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 未生效"; exit 1; }
+
         if [ "${PROFILE}" != "all" ]; then
-          grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 未生效"; exit 1; }
-          grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 未生效"; exit 1; }
-          if ! grep -q "^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y" .config; then
-            echo "::error::设备未被选中: CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
-            grep -oE "^CONFIG_TARGET_DEVICE_rtl9617c_[A-Za-z0-9]+_DEVICE_[A-Za-z0-9_.-]+=y" .config || true
+          if ! grep -q "^CONFIG_TARGET_DEVICE_${TARGET_BOARD}_generic_DEVICE_${PROFILE}=y" .config; then
+            echo "::error::设备未被选中: CONFIG_TARGET_DEVICE_${TARGET_BOARD}_generic_DEVICE_${PROFILE}=y"
+            grep -oE "^CONFIG_TARGET_DEVICE_${TARGET_BOARD}_[A-Za-z0-9]+_DEVICE_[A-Za-z0-9_.-]+=y" .config || true
             exit 1
           fi
-          EXTRA=$(grep -oE "^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_[A-Za-z0-9_.-]+=y" .config \
+          EXTRA=$(grep -oE "^CONFIG_TARGET_DEVICE_${TARGET_BOARD}_generic_DEVICE_[A-Za-z0-9_.-]+=y" .config \
             | sed 's/.*_DEVICE_//; s/=y$//' | grep -vx "${PROFILE}" || true)
           if [ -n "${EXTRA}" ]; then
             echo "::error::除 ${PROFILE} 外还勾中了: ${EXTRA}"
             exit 1
           fi
-          echo "✅ 单机型 ${PROFILE} 校验通过（PER_DEVICE_ROOTFS=y）"
+          echo "✅ 单机型 ${PROFILE} 校验通过（target=${TARGET_BOARD}/generic, PER_DEVICE_ROOTFS=y）"
         else
-          echo "✅ 全机型模式（all）校验通过"
+          echo "✅ 全机型模式（all）校验通过（target=${TARGET_BOARD}/generic, PER_DEVICE_ROOTFS=y）"
         fi
 
     - name: 校验关键包与防膨胀清单
@@ -645,7 +670,7 @@ jobs:
 
         assets = {}
         for f in sorted(fw_dir.glob("*-squashfs-sysupgrade.itb")):
-            m = re.search(r"rtl9617c-generic-([A-Za-z0-9_.-]+)-squashfs-sysupgrade\.itb$", f.name)
+            m = re.search(r"(?:taurus|rtl9617c)-generic-([A-Za-z0-9_.-]+)-squashfs-sysupgrade\.itb$", f.name)
             if not m:
                 continue
             profile = m.group(1)

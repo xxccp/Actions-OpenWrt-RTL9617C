@@ -116,6 +116,13 @@ jobs:
               "$FTTR_MK"
             echo "✅ 已将 openwrt-fttr Makefile 适配至 OpenWrt 核心 include/rust-package.mk"
           fi
+          if [ -f "$FTTR_MK" ] && grep -q 'TARGET_rtl9617c' "$FTTR_MK" && ! grep -q 'TARGET_taurus' "$FTTR_MK"; then
+            sed -i 's/\bTARGET_rtl9617c\b/(TARGET_taurus || TARGET_rtl9617c)/g' "$FTTR_MK"
+          fi
+          FPGA_MK="feeds/rtl9617c/openwrt-fttr/tyfza1-cane-fpga/Makefile"
+          if [ -f "$FPGA_MK" ] && grep -q '@TARGET_rtl9617c' "$FPGA_MK" && ! grep -q 'TARGET_taurus' "$FPGA_MK"; then
+            sed -i 's/@TARGET_rtl9617c/@(TARGET_taurus||TARGET_rtl9617c)/g' "$FPGA_MK"
+          fi
           rm -rf feeds/rtl9617c.tmp
           ./scripts/feeds update -i
         fi
@@ -130,8 +137,16 @@ jobs:
       run: |
         cd /workdir/openwrt
         cp "$GITHUB_WORKSPACE/configs/${SOC}.config" .config
+        if [ -d target/linux/taurus ]; then
+          TARGET_BOARD="taurus"
+        else
+          TARGET_BOARD="rtl9617c"
+        fi
+        sed -i -E "/^CONFIG_TARGET_(taurus|rtl9617c)[=_]|^# CONFIG_TARGET_(taurus|rtl9617c)[ =_]/d" .config
+        echo "CONFIG_TARGET_${TARGET_BOARD}=y" >> .config
+        echo "CONFIG_TARGET_${TARGET_BOARD}_generic=y" >> .config
         make defconfig
-        grep -E "^CONFIG_(GCC_VERSION|BINUTILS_VERSION|LIBC|TARGET_SUFFIX|ARCH|CPU_TYPE)=" .config
+        grep -E "^CONFIG_(TARGET_${TARGET_BOARD}|GCC_VERSION|BINUTILS_VERSION|LIBC|TARGET_SUFFIX|ARCH|CPU_TYPE)=" .config
 
     - name: 计算工具链指纹
       id: tc

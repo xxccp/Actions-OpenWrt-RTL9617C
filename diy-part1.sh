@@ -17,11 +17,12 @@ echo "加载定制 feeds 与外部插件 (diy-part1.sh)"
 echo "=========================================="
 
 # 1. 兼容 crysister/rtl9617c-immortalwrt：修正 conntrack-tools -> conntrack
-IMG_MK="target/linux/rtl9617c/image/Makefile"
-if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
-  sed -i 's/\bconntrack-tools\b/conntrack/g' "$IMG_MK"
-  echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
-fi
+for IMG_MK in target/linux/taurus/image/Makefile target/linux/rtl9617c/image/Makefile; do
+  if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
+    sed -i 's/\bconntrack-tools\b/conntrack/g' "$IMG_MK"
+    echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
+  fi
+done
 
 # 2. 兜底确保 RTL9617C 两个官方聚合源均已登记在 feeds.conf.default
 if ! grep -qE '^src-git[[:space:]]+rtl9617c[[:space:]]' feeds.conf.default; then
