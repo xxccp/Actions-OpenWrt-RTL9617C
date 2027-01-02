@@ -75,7 +75,7 @@ load_uci() {
 	KEEP_CONFIG="$(uci -q get rtl9617c_ota.main.keep_config || echo '1')"
 	AUTO_CHECK="$(uci -q get rtl9617c_ota.main.auto_check || echo '1')"
 	AUTO_UPGRADE="$(uci -q get rtl9617c_ota.main.auto_upgrade || echo '0')"
-	CHECK_CRON="$(uci -q get rtl9617c_ota.main.check_cron || echo '30 4 * * 6')"
+	CHECK_CRON="$(uci -q get rtl9617c_ota.main.check_cron || echo '30 9 * * 6')"
 
 	# 严格校验 repo 格式（owner/name）
 	if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
@@ -376,7 +376,7 @@ cmd_cron() {
 		if printf '%s' "$CHECK_CRON" | grep -Eq '^[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+$'; then
 			printf '%s /usr/sbin/rtl9617c-ota auto >/dev/null 2>&1 # rtl9617c-ota\n' "$CHECK_CRON" >> "${cron_file}.tmp"
 		else
-			printf '30 4 * * 6 /usr/sbin/rtl9617c-ota auto >/dev/null 2>&1 # rtl9617c-ota\n' >> "${cron_file}.tmp"
+			printf '30 9 * * 6 /usr/sbin/rtl9617c-ota auto >/dev/null 2>&1 # rtl9617c-ota\n' >> "${cron_file}.tmp"
 		fi
 	fi
 

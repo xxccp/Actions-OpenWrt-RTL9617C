@@ -209,8 +209,8 @@ return view.extend({
 		o.default = '0';
 
 		o = s.option(form.Value, 'check_cron', '定时检查计划（Cron 表达式）',
-			'默认 30 4 * * 6 表示每周六凌晨 04:30（对应 Actions 每周六 01:00 自动出包完成之后）。');
-		o.default = '30 4 * * 6';
+			'默认 30 9 * * 6 表示每周六上午 09:30（为 Actions 周六 00:23 自动编译留足缓冲时间）。');
+		o.default = '30 9 * * 6';
 		o.rmempty = false;
 
 		this.handleSaveApply = function(ev, mode) {

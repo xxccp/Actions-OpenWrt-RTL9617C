@@ -8,8 +8,8 @@ name: RTL9617C OpenWrt Builder
 on:
   repository_dispatch:
   schedule:
-    # 每周六北京时间 01:00（UTC+8）= 每周五 UTC 17:00 自动编译全机型固件并发布至 Release
-    - cron: '0 17 * * 5'
+    # 每周六北京时间 00:23（UTC+8）= 每周五 UTC 16:23（非整点错峰，避开 GitHub Actions 整点队列拥堵）自动编译全机型固件并发布至 Release
+    - cron: '23 16 * * 5'
   workflow_dispatch:
     inputs:
       source:
@@ -161,7 +161,7 @@ jobs:
           exit 0
         fi
 
-        # 定时构建（每周六 01:00 北京时间）：与最近一次已发布的 Release 中记录的 upstream-fp 比对
+        # 定时构建（每周六 00:23 北京时间）：与最近一次已发布的 Release 中记录的 upstream-fp 比对
         LATEST_TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty' 2>/dev/null || true)"
         LAST_FP=""
         if [ -n "$LATEST_TAG" ]; then

@@ -52,7 +52,7 @@ function rpc_info() {
 		keep_config: (u.get('rtl9617c_ota', 'main', 'keep_config') || '1') == '1',
 		auto_check: (u.get('rtl9617c_ota', 'main', 'auto_check') || '1') == '1',
 		auto_upgrade: (u.get('rtl9617c_ota', 'main', 'auto_upgrade') || '0') == '1',
-		check_cron: u.get('rtl9617c_ota', 'main', 'check_cron') || '30 4 * * 6',
+		check_cron: u.get('rtl9617c_ota', 'main', 'check_cron') || '30 9 * * 6',
 		running,
 		cached,
 		progress
